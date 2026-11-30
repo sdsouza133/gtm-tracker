@@ -68,10 +68,10 @@ def test_core_roles() -> None:
         ("Edmonton, AB (Hybrid)", "", True),
         ("Halifax, Nova Scotia, Canada", "", True),
         ("Greater Toronto Area (Hybrid)", "", True),
-        # US towns that share a Canadian city's name stay in the US, and "on-site" isn't Ontario
+        # US towns that share a Canadian city's name stay in the US, and "on site" isn't Ontario
         ("Hamilton, OH (On-site)", "", False),
         ("Burlington, VT (Hybrid)", "", False),
-        ("Austin, TX, on-site", "", False),
+        ("Austin, TX, on site", "", False),
     ],
 )
 def test_workable_from_toronto(location: str, text: str, ok: bool) -> None:
