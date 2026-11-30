@@ -56,8 +56,14 @@ NEEDS_US = re.compile(
     r"|\bremote\s*[(\-:,]?\s*(?:u\.?s\.?a?|united states)\b(?!\s*(?:or|/|and|,)\s*canada)",
     re.IGNORECASE,
 )
+# Canadian places: the country, a province by name, a city whose name is Canadian only, or LinkedIn's ", ON" form. The
+# province codes must be capitals after a comma, so "Hamilton, ON" is Canada and "Remote, on-site" is not; Canadian
+# cities whose names a US town shares (Hamilton, Burlington, London) count through their province code.
 CANADA = re.compile(
-    r"\b(canada|toronto|ontario|vancouver|montr[eé]al|ottawa|calgary|waterloo|mississauga|british columbia|quebec)\b",
+    r"\b(canada|toronto|ontario|vancouver|montr[eé]al|ottawa|calgary|edmonton|winnipeg|waterloo|kitchener|"
+    r"mississauga|brampton|greater toronto|british columbia|qu[eé]bec|alberta|manitoba|saskatchewan|nova scotia|"
+    r"new brunswick|newfoundland|prince edward island|yukon|nunavut|northwest territories)\b"
+    r"|,\s*(?-i:ON|BC|AB|QC|MB|SK|NS|NB|NL|PE|YT|NT|NU)\b(?!-)",
     re.IGNORECASE,
 )
 REMOTE = re.compile(r"\bremote\b", re.IGNORECASE)
@@ -67,8 +73,9 @@ SALARY = re.compile(
     re.IGNORECASE,
 )
 CORE = re.compile(
-    r"\b(gtm|go[- ]to[- ]market)\b[^,|(]*\b(engineer|engineering|automation|architect)\b"
-    r"|\b(engineer|engineering)\b[^|(]*\b(gtm|go[- ]to[- ]market)\b",
+    r"\b(gtm|go[- ]to[- ]market)\b[^,|(]*\b(engineer|engineering|automation|architect|builder)\b"
+    r"|\b(engineer|engineering)\b[^|(]*\b(gtm|go[- ]to[- ]market)\b"
+    r"|\b(engineer|engineering)\s*[(\[]\s*(gtm|go[- ]to[- ]market)\b",  # "Senior AI Engineer (GTM)"
     re.IGNORECASE,
 )
 NOT_CORE = re.compile(r"\b(analyst|administrator|admin|specialist|coordinator|intern)\b", re.IGNORECASE)
@@ -135,6 +142,35 @@ def domain_of(url: str) -> str:
     return re.split(r"[/?#]", u, maxsplit=1)[0]  # the host only: no path, query or #fragment
 
 
+# Hosts a LinkedIn company page lists as its "website" that aren't the company's own: a link-in-bio page or a social
+# profile. Many companies share each one, so it can't name a company.
+SHARED_HOSTS = frozenset(
+    {
+        "linktr.ee",
+        "linkin.bio",
+        "lnk.bio",
+        "bio.link",
+        "beacons.ai",
+        "bit.ly",
+        "linkedin.com",
+        "facebook.com",
+        "instagram.com",
+        "twitter.com",
+        "x.com",
+        "youtube.com",
+        "medium.com",
+        "github.com",
+        "sites.google.com",
+    }
+)
+
+
+def company_domain(url: str) -> str:
+    """The company's own domain from its website, or "" when the site is a shared host (a link-in-bio page, say)."""
+    host = domain_of(url)
+    return "" if host in SHARED_HOSTS else host
+
+
 def web_url(url: str | None) -> str:
     """The link if it's http(s), else "": job data comes from outside and ends up in an href."""
     u = (url or "").strip()
@@ -147,8 +183,11 @@ def linkedin_slug(url: str) -> str:
 
 
 def title_score(title: str) -> int:
+    """A GTM engineering title (`core_role`) is always the role itself, however it's worded."""
     if not title or SKIP_TITLE.search(title):
         return 0
+    if core_role(title):
+        return 3
     t = title.lower()
     return max((score for score, rx in TITLE_RULES if re.search(rx, t)), default=0)
 
@@ -202,8 +241,10 @@ def fits(job: dict[str, Any], cfg: RadarConfig) -> tuple[bool, str]:
 
 
 def is_overseas(job: dict[str, Any]) -> bool:
-    """Outside the US and Canada (India, Singapore, Europe...)."""
-    return bool(OVERSEAS.search(job.get("location") or "")) and "canada" not in (job.get("flags") or [])
+    """Outside the US and Canada (India, Singapore, Europe...). "London, ON" is Canada."""
+    location = job.get("location") or ""
+    canadian = "canada" in (job.get("flags") or []) or bool(CANADA.search(location))
+    return bool(OVERSEAS.search(location)) and not canadian
 
 
 def flags_for(location: str, text: str) -> list[str]:

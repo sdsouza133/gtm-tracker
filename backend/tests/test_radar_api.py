@@ -75,6 +75,7 @@ def test_state_and_config(radar_client: TestClient, db: Session) -> None:
     body = radar_client.get("/api/radar").json()
     assert [i["id"] for i in body["items"]] == ["li-1", "li-2"]
     assert (body["treg"], body["config"]["hour"], body["posts"][0]["author"]) == (False, 7, "Pat")
+    assert body["status"]["schedule_on"] is False  # the tests run with RADAR_SCHEDULE off, so the page can say so
     r = radar_client.patch("/api/radar/config", json={"hour": 9, "keywords": ["GTM Engineer"]})
     assert (r.json()["hour"], r.json()["keywords"], r.json()["min_usd"]) == (9, ["GTM Engineer"], 100000)
     r = radar_client.patch("/api/radar/config", json={"min_fit": 3})
@@ -164,3 +165,18 @@ def test_a_role_matches_a_tracked_company_without_reading_them_all(db: Session) 
     assert find(db, {"board": {"slug": "boardco"}}) is by_board
     assert find(db, {"company": "Nobody"}) is None
     assert radar.company_with_domain(db, "site.example") is by_site
+
+
+def test_a_link_in_bio_site_never_names_a_company(db: Session) -> None:
+    """A company page whose "website" is a link-in-bio page (linktr.ee) shares that host with many companies."""
+    f.company(db, name="Bio Co", domain="linktr.ee", website="https://linktr.ee/bioco")
+    job = {"company": "Someone Else", "website": "https://linktr.ee/someone"}
+    assert radar.find_company(db, job) is None
+    assert radar.Index(db).match(job) is None
+
+
+def test_a_role_added_from_a_link_in_bio_site_gets_no_domain(radar_client: TestClient, db: Session) -> None:
+    item(db, website="https://linktr.ee/deltahq")
+    company = db.get(Company, radar_client.post("/api/radar/items/li-1/add").json()["company_id"])
+    assert company is not None
+    assert company.domain is None

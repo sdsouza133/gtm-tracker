@@ -83,6 +83,7 @@ def state(session: DbSession, settings: AppSettings) -> RadarOut:
     posts = [HiringPost.model_validate(p) for p in radar.get_setting(session, "radar_posts", []) if isinstance(p, dict)]
     status_now = dict(radar.get_setting(session, "radar_status", {}))
     status_now["running"] = radar.is_running(session, status_now)
+    status_now["schedule_on"] = settings.radar_schedule  # off means only the Refresh button (or a person) runs it
     return RadarOut(
         status=status_now,
         config=RadarConfigOut(**radar.config(session).__dict__),
