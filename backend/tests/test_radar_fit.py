@@ -4,10 +4,12 @@ import pytest
 
 from app.radar.fit import (
     RadarConfig,
+    company_domain,
     core_role,
     domain_of,
     fits,
     flags_for,
+    is_overseas,
     pay_ok,
     salary_in,
     title_score,
@@ -27,6 +29,10 @@ CFG = RadarConfig()
         ("Salesforce Administrator", 1),
         ("GTM Recruiter", 0),
         ("Account Executive", 0),
+        ("Senior AI Engineer (GTM)", 3),  # the GTM tag in brackets after the title (Paddle, Toronto)
+        ("GTM AI Builder", 3),
+        ("Senior Engineering Manager - GTM", 3),
+        ("Senior Software Engineer (Remote)", 0),
     ],
 )
 def test_title_score(title: str, score: int) -> None:
@@ -37,6 +43,10 @@ def test_core_roles() -> None:
     assert core_role("Founding GTM Engineer")
     assert not core_role("GTM Systems Analyst")
     assert not core_role("RevOps Manager")
+    assert core_role("Senior AI Engineer (GTM)")
+    assert core_role("Go-to-Market Engineer (AI & Sales Automation)")
+    assert not core_role("Software Engineer (Remote)")
+    assert not core_role("GTM Systems & AI Specialist")
 
 
 @pytest.mark.parametrize(
@@ -51,6 +61,17 @@ def test_core_roles() -> None:
         ("United States", "", True),
         ("Remote", "You must be authorized to work in the United States without sponsorship", False),
         ("Remote (Hybrid)", "", False),
+        # anywhere in Canada, on-site or hybrid, by province code or name (OneRiver, Hamilton)
+        ("Hamilton, ON (Hybrid)", "", True),
+        ("Kitchener, ON (On-site)", "", True),
+        ("Burlington, ON", "", True),
+        ("Edmonton, AB (Hybrid)", "", True),
+        ("Halifax, Nova Scotia, Canada", "", True),
+        ("Greater Toronto Area (Hybrid)", "", True),
+        # US towns that share a Canadian city's name stay in the US, and "on site" isn't Ontario
+        ("Hamilton, OH (On-site)", "", False),
+        ("Burlington, VT (Hybrid)", "", False),
+        ("Austin, TX, on site", "", False),
     ],
 )
 def test_workable_from_toronto(location: str, text: str, ok: bool) -> None:
@@ -85,6 +106,10 @@ def test_fits_explains_why_not() -> None:
     us_only = {"title": "GTM Engineer", "location": "Remote", "flags": ["us_only"]}
     assert fits(us_only, CFG)[1] == "on-site in the US, or US-only"
     assert fits({"title": "GTM Engineer", "location": "Remote", "salary": "$60K-$80K"}, CFG)[1] == "pay under the floor"
+    # the two Canadian roles the radar used to drop
+    onsite_in_hamilton = {"title": "Go-to-Market Engineer (AI & Sales Automation)", "location": "Hamilton, ON (Hybrid)"}
+    assert fits(onsite_in_hamilton, CFG) == (True, "")
+    assert fits({"title": "Senior AI Engineer (GTM)", "location": "Toronto, ON (Remote)"}, CFG) == (True, "")
     loose = RadarConfig(core_only=False, toronto_ok=False)
     assert fits({"title": "RevOps Analyst", "location": "Austin, TX"}, loose) == (True, "")
 
@@ -97,6 +122,19 @@ def test_config_from_setting_ignores_unknown_and_empty_values() -> None:
 
 def test_flags() -> None:
     assert flags_for("Toronto, ON", "") == ["canada"]
+    assert flags_for("Hamilton, ON (Hybrid)", "") == ["canada"]
+
+
+def test_london_ontario_is_not_overseas() -> None:
+    assert not is_overseas({"location": "London, ON", "flags": []})
+    assert is_overseas({"location": "London, England, United Kingdom", "flags": []})
+
+
+def test_company_domain_skips_shared_hosts() -> None:
+    assert company_domain("https://www.paddle.com/") == "paddle.com"
+    assert company_domain("https://linktr.ee/paddlehq") == ""
+    assert company_domain("https://www.linkedin.com/company/paddle") == ""
+    assert company_domain("") == ""
     assert flags_for("New York", "We're a remote-first team. Must be a US citizen.") == ["remote", "us_only"]
 
 

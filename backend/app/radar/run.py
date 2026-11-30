@@ -34,7 +34,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import Settings, get_settings
 from app.models import Company, Move, MoveStatus, MoveType, ParkedWhy, RadarItem, Setting, Stage
 from app.radar import boards, people, sources
-from app.radar.fit import RadarConfig, domain_of, fits, is_overseas, linkedin_slug, norm, web_url
+from app.radar.fit import RadarConfig, company_domain, domain_of, fits, is_overseas, linkedin_slug, norm, web_url
 from app.services.history import record
 from app.services.outreach import NewPerson, RuleError, add_person
 from app.treg import Caller, Treg
@@ -339,7 +339,7 @@ def _company_snapshot(c: Company) -> dict[str, Any]:
     return {
         "id": c.id,
         "name": c.name,
-        "domain": c.domain or domain_of(c.website or ""),
+        "domain": company_domain(c.domain or c.website or ""),
         "job_url": c.job_url or "",
         "open_role": c.open_role or "",
         "jobs": c.research.get("jobs") or {},
@@ -352,7 +352,7 @@ BOARD_SLUG = Company.research["jobs"]["board"]["slug"].as_string()
 def _job_keys(job: dict[str, Any]) -> list[tuple[str, str]]:
     return [
         ("l", linkedin_slug(job.get("company_linkedin") or "")),
-        ("d", domain_of(job.get("website") or "")),
+        ("d", company_domain(job.get("website") or "")),
         ("n", norm(job.get("company") or "")),
         ("b", ((job.get("board") or {}).get("slug") or "").lower()),
     ]
@@ -371,7 +371,7 @@ class Index:
         for cid, linkedin, domain, website, name, slug in rows:
             for key in (
                 ("l", linkedin_slug(linkedin or "")),
-                ("d", domain or domain_of(website or "")),
+                ("d", company_domain(domain or website or "")),
                 ("n", norm(name)),
                 ("b", (slug or "").lower()),
             ):
@@ -452,7 +452,7 @@ def add_to_board(
             return Added(company, open_apply, False)
     else:
         board = j.get("board")
-        domain = domain_of(j.get("website") or "") or None
+        domain = company_domain(j.get("website") or "") or None
         company = Company(
             name=item.company or "Unknown company",
             domain=domain if domain and company_with_domain(session, domain) is None else None,
@@ -953,7 +953,7 @@ def find_board_for(
         c = session.get(Company, company_id)
         if c is None:
             return
-        name, domain, job_url = c.name, c.domain or domain_of(c.website or ""), c.job_url or ""
+        name, domain, job_url = c.name, company_domain(c.domain or c.website or ""), c.job_url or ""
     found = boards.find_jobs(web, name, domain, job_url, title)
     if not found.board:
         return
