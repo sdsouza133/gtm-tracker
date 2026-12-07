@@ -1,9 +1,10 @@
 import { clsx } from "clsx";
 import { ExternalLink, Plus, RefreshCw, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
 import {
+  type HiringPost,
   type RadarItem,
   type RadarState,
   useAddRadarItem,
@@ -47,7 +48,16 @@ function Status({ data }: { data: RadarState }) {
             {(sm["tracked_new"] ?? 0) + (sm["linkedin_tracked"] ?? 0)} new at your companies ·{" "}
             {sm["auto_added"] ? `${sm["auto_added"]} added to the board with ${sm["people_added"] ?? 0} people · ` : ""}
             {sm["inbox_new"] ?? 0} new in the inbox · {sm["boards_checked"] ?? 0} job boards checked
+            {sm["posts_checked"]
+              ? ` · ${sm["posts_roles"] ?? 0} of ${sm["posts_checked"]} hiring posts were roles`
+              : ""}
             {sm["spent_usd"] ? ` · $${sm["spent_usd"].toFixed(2)} on searches` : ""}
+          </p>
+        )}
+        {!s.running && !!sm["posts_unread"] && (
+          <p className="mt-1 text-[13px] text-muted">
+            {sm["posts_unread"]} hiring posts wait to be read. Reading them needs an Anthropic API key
+            (ANTHROPIC_API_KEY) on the server.
           </p>
         )}
         {s.error && <p className="mt-1 text-[13px] text-bad">{s.error}</p>}
@@ -100,6 +110,7 @@ function InboxRow({ item }: { item: RadarItem }) {
           {item.flags.includes("canada") && <Chip tone="warm">Canada</Chip>}
           {item.flags.includes("remote") && <Chip tone="good">Remote</Chip>}
           {item.flags.includes("us_only") && <Chip tone="bad">US work authorization</Chip>}
+          {item.flags.includes("no_location") && <Chip tone="warm">Location not stated</Chip>}
           {item.on_bench && <Chip>On your bench</Chip>}
           {item.location && <span>{item.location}</span>}
           {item.salary && <span>· {item.salary}</span>}
@@ -107,6 +118,24 @@ function InboxRow({ item }: { item: RadarItem }) {
           <span>· {item.source}</span>
         </div>
         {item.snippet && <p className="mt-1.5 line-clamp-2 text-[13px] text-body">{item.snippet}</p>}
+        {item.contact && (
+          <p className="mt-1 text-[13px] text-body">
+            Posted by {item.contact}
+            {safeUrl(item.post_url) && (
+              <>
+                {" · "}
+                <a
+                  href={safeUrl(item.post_url)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-accent hover:underline"
+                >
+                  the post
+                </a>
+              </>
+            )}
+          </p>
+        )}
       </div>
       <div className="flex shrink-0 gap-2">
         <Button
@@ -134,6 +163,52 @@ function InboxRow({ item }: { item: RadarItem }) {
       </div>
     </article>
   );
+}
+
+function PostOutcome({ post }: { post: HiringPost }) {
+  const company = post.company_id ? (
+    <Link to={`/companies/${post.company_id}`} className="text-accent hover:underline">
+      {post.company || "the company"}
+    </Link>
+  ) : (
+    post.company
+  );
+  const title = post.title ? <span className="text-muted">· {post.title}</span> : null;
+  const row = "flex flex-wrap items-center gap-1.5 text-[13px]";
+  switch (post.outcome) {
+    case "added":
+      return (
+        <p className={clsx(row, "text-body")}>
+          <Chip tone="good">Added</Chip> {company} {title}
+        </p>
+      );
+    case "tracked":
+      return (
+        <p className={clsx(row, "text-body")}>
+          <Chip tone="good">Apply move</Chip> at {company} {title}
+        </p>
+      );
+    case "inbox":
+      return (
+        <p className={clsx(row, "text-body")}>
+          <Chip tone="accent">In your inbox</Chip> {post.company} {title}
+        </p>
+      );
+    case "dismissed":
+      return (
+        <p className={clsx(row, "text-muted")}>
+          <Chip>Dismissed</Chip> {post.company}
+        </p>
+      );
+    case "skipped":
+      return (
+        <p className={clsx(row, "text-muted")}>
+          <Chip>Skipped</Chip> {post.why}
+        </p>
+      );
+    default:
+      return <p className="text-[13px] text-muted">Not checked yet</p>;
+  }
 }
 
 function Settings({ data }: { data: RadarState }) {
@@ -286,7 +361,8 @@ export function RadarPage() {
           <span className="text-[13px] text-muted">{data.posts.length}</span>
         </div>
         <p className="-mt-1 text-[13px] text-muted">
-          People saying on LinkedIn that they're hiring a GTM engineer. The poster is often the hiring manager.
+          People saying on LinkedIn that they're hiring a GTM engineer. Each open role at the poster's own company goes
+          where a LinkedIn role would, with the poster saved as the person to write to.
         </p>
         {data.posts.length ? (
           <Card className="divide-y divide-line-soft">
@@ -308,6 +384,7 @@ export function RadarPage() {
                     </span>
                   )}
                 </p>
+                <PostOutcome post={p} />
                 <p className="line-clamp-3 text-[13px] text-body">{p.text}</p>
                 {safeUrl(p.url) && (
                   <a

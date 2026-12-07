@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     magnet_icp_model: str = "claude-opus-5-5"
     magnet_screen_model: str = "claude-haiku-5-5"
+    # The radar's reader of LinkedIn hiring posts (needs ANTHROPIC_API_KEY): is it an opening, at which company.
+    radar_post_model: str = "claude-haiku-5-5"
     # Run the radar every morning (at radar_config.hour, local time). Off in tests and one-off scripts.
     radar_schedule: bool = True
     # Once a day, park companies nobody has touched in radar_config.ttl_days (rolling). Runs even with the radar off;

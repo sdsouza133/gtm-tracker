@@ -1,10 +1,38 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-import type { RadarState } from "@/api/hooks";
+import type { HiringPost, RadarItem, RadarState } from "@/api/hooks";
 import { App } from "@/App";
 import { SIGNED_IN } from "@/test/fixtures";
 import { mockApi, renderApp } from "@/test/render";
+
+const delta: RadarItem = {
+  id: "li-1",
+  company: "Delta Example",
+  title: "GTM Engineer",
+  url: "https://www.linkedin.com/jobs/view/1",
+  posted: "2026-10-25",
+  fit: 3,
+  state: "new",
+  company_id: null,
+  location: "Remote",
+  salary: "$150K",
+  flags: ["remote", "us_only"],
+  source: "LinkedIn",
+  snippet: "Build our GTM systems",
+  on_bench: false,
+};
+
+const pat: HiringPost = {
+  id: "p1",
+  url: "https://x.example/p1",
+  posted: "",
+  author: "Pat Example",
+  author_url: "",
+  headline: "VP Sales",
+  recruiter: false,
+  text: "We're hiring a GTM engineer",
+};
 
 const state: RadarState = {
   status: {
@@ -31,37 +59,10 @@ const state: RadarState = {
     auto_add_max: 10,
     people_per_company: 4,
     people_usd: 0.3,
+    posts_usd: 0.2,
   },
-  items: [
-    {
-      id: "li-1",
-      company: "Delta Example",
-      title: "GTM Engineer",
-      url: "https://www.linkedin.com/jobs/view/1",
-      posted: "2026-10-25",
-      fit: 3,
-      state: "new",
-      company_id: null,
-      location: "Remote",
-      salary: "$150K",
-      flags: ["remote", "us_only"],
-      source: "LinkedIn",
-      snippet: "Build our GTM systems",
-      on_bench: false,
-    },
-  ],
-  posts: [
-    {
-      id: "p1",
-      url: "https://x.example/p1",
-      posted: "",
-      author: "Pat Example",
-      author_url: "",
-      headline: "VP Sales",
-      recruiter: false,
-      text: "We're hiring a GTM engineer",
-    },
-  ],
+  items: [delta],
+  posts: [pat],
   treg: false,
 };
 
@@ -75,6 +76,45 @@ describe("Radar", () => {
     expect(screen.getByText("US work authorization")).toBeInTheDocument();
     expect(screen.getByText("Pat Example")).toBeInTheDocument();
     expect(screen.getByText(/need a treg token/)).toBeInTheDocument();
+    expect(screen.getByText("Not checked yet")).toBeInTheDocument();
+  });
+
+  it("shows who posted a role and what became of each hiring post", async () => {
+    const withPosts: RadarState = {
+      ...state,
+      status: {
+        last_run_at: "2026-10-26T11:05:00Z",
+        summary: { inbox_new: 1, boards_checked: 40, posts_checked: 4, posts_roles: 2, posts_unread: 3 },
+      },
+      items: [
+        {
+          ...delta,
+          id: "post-1",
+          flags: ["no_location"],
+          source: "hiring post",
+          contact: "Nia Example · Head of Growth",
+          post_url: "https://www.linkedin.com/posts/nia_1",
+        },
+      ],
+      posts: [
+        { ...pat, id: "1", outcome: "added", company: "Kappa", company_id: "c1", title: "Founding GTM Engineer" },
+        { ...pat, id: "2", outcome: "tracked", company: "Acme", company_id: "c2", title: "GTM Engineer" },
+        { ...pat, id: "3", outcome: "skipped", why: "works at Eta, not Zeta" },
+      ],
+    };
+    mockApi({ ...SIGNED_IN, "GET /api/radar": { body: withPosts } });
+    renderApp(<App />, { path: "/radar" });
+    expect(await screen.findByText(/2 of 4 hiring posts were roles/)).toBeInTheDocument();
+    expect(screen.getByText(/3 hiring posts wait to be read/)).toBeInTheDocument();
+    expect(screen.getByText("Location not stated")).toBeInTheDocument();
+    expect(screen.getByText(/Posted by Nia Example · Head of Growth/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "the post" })).toHaveAttribute(
+      "href",
+      "https://www.linkedin.com/posts/nia_1",
+    );
+    expect(screen.getByRole("link", { name: "Kappa" })).toHaveAttribute("href", "/companies/c1");
+    expect(screen.getByRole("link", { name: "Acme" })).toHaveAttribute("href", "/companies/c2");
+    expect(screen.getByText("works at Eta, not Zeta")).toBeInTheDocument();
   });
 
   it("adds a role, dismisses one, runs now and saves settings", async () => {

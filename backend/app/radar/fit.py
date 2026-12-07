@@ -2,7 +2,7 @@
 
 import re
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 # how close a title is to the target role: 3 = the role itself, 2 = next door, 1 = worth a look
@@ -106,7 +106,7 @@ class RadarConfig:
         ]
     )
     locations: list[str] = field(default_factory=lambda: ["United States", "Canada"])
-    per_search: int = 25  # most jobs taken from each keyword x location search
+    per_search: int = 100  # most jobs taken from each keyword x location search
     daily_usd: float = 0.30  # the most the LinkedIn search spends in a pass (searches plus full postings)
     hour: int = 7  # local hour the morning run starts
     min_fit: int = 2  # 3 = the role itself, 2 = next door (RevOps, GTM systems), 1 = worth a look
@@ -124,6 +124,7 @@ class RadarConfig:
     auto_add_max: int = 10  # the most companies one pass adds
     people_per_company: int = 4  # people looked up at each company added
     people_usd: float = 0.30  # the most one pass spends looking people up
+    posts_usd: float = 0.20  # the most one pass spends reading who wrote the hiring posts (their LinkedIn profiles)
 
     @classmethod
     def from_setting(cls, value: Any) -> "RadarConfig":
@@ -238,6 +239,17 @@ def fits(job: dict[str, Any], cfg: RadarConfig) -> tuple[bool, str]:
     if not pay_ok(job.get("salary") or "", cfg, bool(CANADA.search(location))):
         return False, "pay under the floor"
     return True, ""
+
+
+def judge(job: dict[str, Any], cfg: RadarConfig) -> tuple[bool, str]:
+    """`fits`, for a role that may not say where it is (a hiring post, a search result): then only the title and pay
+    are checked, and the role is flagged `no_location` so a refresh leaves it in the inbox for you to decide."""
+    if not (job.get("location") or "").strip():
+        job["flags"] = [*(f for f in job.get("flags") or [] if f != "no_location"), "no_location"]
+        return fits(job, replace(cfg, toronto_ok=False))
+    if is_overseas(job):
+        return False, "outside the US and Canada"
+    return fits(job, cfg)
 
 
 def is_overseas(job: dict[str, Any]) -> bool:

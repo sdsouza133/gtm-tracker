@@ -26,6 +26,7 @@ const config: RadarState["config"] = {
   auto_add_max: 10,
   people_per_company: 4,
   people_usd: 0.3,
+  posts_usd: 0.2,
 };
 const lastRun = {
   last_run_at: "2026-10-26T11:05:00Z",

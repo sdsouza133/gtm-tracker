@@ -4,13 +4,19 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
+from app.radar.boards import SMARTRECRUITERS_PAGE
 from app.radar.fit import RadarConfig
 from app.radar.sources import (
+    ATS_SITES,
     GOOGLE_SEARCH,
     JOB_DETAILS,
     LINKEDIN_JOBS,
+    OTHER_SITES,
+    POST_PAGES,
     POST_QUERIES,
     POST_SEARCH,
+    POSTS_CAP_USD,
+    POSTS_PAGE,
     parse_job,
     search_ats,
     search_linkedin,
@@ -19,7 +25,7 @@ from app.radar.sources import (
     window_seconds,
 )
 from app.treg import TregError
-from tests.radar_fakes import FakeWeb, ashby, ashby_job, job_details, linkedin_item
+from tests.radar_fakes import FakeReader, FakeWeb, ashby, ashby_job, job_details, linkedin_item
 from tests.treg_fakes import FakeTreg, pages
 
 UUID_FIT = "dddddddd-dddd-dddd-dddd-dddddddddddd"
@@ -61,8 +67,8 @@ def test_job_boards_found_through_google_are_read_from_the_board() -> None:
         "$150K – $170K",
     )
     assert (found.meta["boards"], found.meta["read"], found.meta["kept"]) == (1, 2, 1)
-    assert len(treg.calls) == 5  # one Google search per job-board site
-    assert found.meta["charged_usd"] == pytest.approx(0.005)
+    assert len(treg.calls) == len(ATS_SITES)  # one Google search per board site; none for the sites Claude reads
+    assert found.meta["charged_usd"] == pytest.approx(0.001 * len(ATS_SITES))
 
 
 def test_a_failed_google_search_still_reads_the_boards_already_found() -> None:
@@ -204,7 +210,8 @@ def test_hiring_posts() -> None:
     found = search_posts(treg, "24h")
     assert [p["id"] for p in found.jobs] == ["p1"]  # the same post from every query, once; no job seekers
     assert {q["postedLimit"] for _, q, _, _ in treg.calls} == {"24h"}
-    assert found.meta == {"scanned": 12, "kept": 1, "window": "24h", "charged_usd": 0.024}
+    n = len(POST_QUERIES)  # a short page means no second page
+    assert found.meta == {"scanned": 2 * n, "kept": 1, "window": "24h", "charged_usd": pytest.approx(0.004 * n)}
 
 
 def test_a_failed_post_search_keeps_the_posts_already_read() -> None:
@@ -224,3 +231,118 @@ def test_search_window() -> None:
     assert window_seconds(None) == 86400
     assert window_seconds(0.2) == 86400  # at least a day
     assert window_seconds(30) == 7 * 86400  # at most a week
+
+
+def test_full_pages_of_posts_lead_to_the_next_page_within_the_cap() -> None:
+    hiring = [
+        {"id": f"p{i}", "content": "We're hiring a GTM engineer! DM me.", "author": {"name": "Pat"}}
+        for i in range(POSTS_PAGE * POST_PAGES + 10)
+    ]
+    treg = FakeTreg({POST_SEARCH: pages(hiring, POSTS_PAGE)}, price=0.004)
+    found = search_posts(treg, "week")
+    first = [q["page"] for _, q, _, _ in treg.calls if q["search"] == POST_QUERIES[0]]
+    assert first == [str(n) for n in range(1, POST_PAGES + 1)]  # full pages lead on, up to the limit
+    assert len(found.jobs) == POSTS_PAGE * POST_PAGES
+    assert len(treg.calls) == round(POSTS_CAP_USD / 0.004)  # then the cap stops it
+    assert found.meta["charged_usd"] <= POSTS_CAP_USD + 1e-9
+
+
+WELLFOUND = "https://wellfound.com/jobs/3049128-gtm-engineer"
+YC = "https://www.workatastartup.com/jobs/71234"
+LISTING = "https://wellfound.com/role/r/gtm-engineer"
+ONSITE = "https://ats.rippling.com/orbit/jobs/aaaaaaaa-0000-0000-0000-000000000000"
+
+
+def _job_sites(_query: object, body: dict[str, str] | None) -> dict[str, object]:
+    assert body is not None
+    found = {
+        "site:wellfound.com": [
+            {"link": WELLFOUND, "title": "GTM Engineer at Kappa", "snippet": "Remote · $150k – $180k"},
+            {"link": LISTING, "title": "GTM Engineer jobs", "snippet": "120 open roles"},
+        ],
+        "site:workatastartup.com": [{"link": YC, "title": "Founding GTM Engineer at Lambda", "snippet": "Lambda"}],
+        "site:ats.rippling.com": [{"link": ONSITE, "title": "GTM Engineer - Orbit", "snippet": "San Francisco"}],
+    }
+    return {"organic": next((hits for site, hits in found.items() if body["q"].startswith(site)), [])}
+
+
+def test_job_sites_without_a_board_reader_are_read_by_claude() -> None:
+    reader = FakeReader(
+        hits={
+            WELLFOUND: {
+                "posting": True,
+                "company": "Kappa",
+                "title": "GTM Engineer",
+                "location": "Remote (North America)",
+                "pay": "",
+            },
+            YC: {"posting": True, "company": "Lambda", "title": "Founding GTM Engineer", "location": "", "pay": ""},
+            LISTING: {"posting": False, "company": "", "title": "", "location": "", "pay": ""},
+            ONSITE: {
+                "posting": True,
+                "company": "Orbit",
+                "title": "GTM Engineer",
+                "location": "San Francisco, CA (On-site)",
+                "pay": "",
+            },
+        }
+    )
+    treg = FakeTreg({GOOGLE_SEARCH: _job_sites})
+    cfg = RadarConfig(keywords=["GTM Engineer", "GTM Automation"])
+    found = search_ats(treg, FakeWeb(), cfg, days=1, today=date(2026, 10, 26), reader=reader)
+
+    queries = [b["q"] for _, _, b, _ in treg.calls if b]
+    assert queries[: len(OTHER_SITES)] == [f'site:{site} ("GTM Engineer" OR "GTM Automation")' for site in OTHER_SITES]
+    assert len(queries) == len(OTHER_SITES) + 2 * len(ATS_SITES)
+    jobs = {j["company"]: j for j in found.jobs}
+    assert set(jobs) == {"Kappa", "Lambda"}  # not the list of jobs, not the one on-site in the US
+    kappa = jobs["Kappa"]
+    assert (kappa["source"], kappa["url"], kappa["salary"]) == ("Wellfound (Google)", WELLFOUND, "$150k – $180k")
+    assert kappa["id"].startswith("web-")
+    assert "no_location" in jobs["Lambda"]["flags"]  # kept for you to decide, never added by a refresh
+    assert (found.meta["sites"], found.error) == (4, "")
+    assert sorted(reader.hit_calls[0]) == sorted([WELLFOUND, LISTING, YC, ONSITE])
+
+
+def test_without_claude_the_job_sites_are_not_searched() -> None:
+    treg = FakeTreg({GOOGLE_SEARCH: _job_sites})
+    found = search_ats(treg, FakeWeb(), RadarConfig(keywords=["GTM Engineer"]), days=1, today=date(2026, 10, 26))
+    assert not any("wellfound" in b["q"] for _, _, b, _ in treg.calls if b)
+    assert found.jobs == []
+
+
+def test_claude_failing_keeps_the_board_roles_and_says_why() -> None:
+    def google(_query: object, body: dict[str, str] | None) -> dict[str, object]:
+        assert body is not None
+        if body["q"] == 'site:jobs.ashbyhq.com "GTM Engineer"':
+            return {"organic": [{"link": f"https://jobs.ashbyhq.com/acme/{UUID_FIT}"}]}
+        return _job_sites(None, body)
+
+    web = FakeWeb(json_by_url=ashby("acme", ashby_job("GTM Engineer", UUID_FIT, posted="2026-10-25")))
+    reader = FakeReader(fail=True)
+    cfg = RadarConfig(keywords=["GTM Engineer"])
+    found = search_ats(FakeTreg({GOOGLE_SEARCH: google}), web, cfg, days=1, today=date(2026, 10, 26), reader=reader)
+    assert [j["job_id"] for j in found.jobs] == [UUID_FIT]
+    assert "Claude couldn't read the job search results" in found.error
+
+
+def test_a_smartrecruiters_link_is_read_from_its_board() -> None:
+    def google(_query: object, body: dict[str, str] | None) -> dict[str, object]:
+        assert body is not None
+        if body["q"].startswith("site:jobs.smartrecruiters.com"):
+            return {"organic": [{"link": "https://jobs.smartrecruiters.com/Mu/744000012345678-gtm-engineer"}]}
+        return {"organic": []}
+
+    api = f"https://api.smartrecruiters.com/v1/companies/Mu/postings?limit={SMARTRECRUITERS_PAGE}&offset=0"
+    posting = {
+        "id": "744000012345678",
+        "name": "GTM Engineer",
+        "company": {"name": "Mu"},
+        "location": {"city": "Toronto", "region": "ON", "country": "ca"},
+        "releasedDate": "2026-10-25T00:00:00Z",
+    }
+    web = FakeWeb(json_by_url={api: {"content": [posting], "totalFound": 1}})
+    found = search_ats(FakeTreg({GOOGLE_SEARCH: google}), web, RadarConfig(), days=1, today=date(2026, 10, 26))
+    assert [(j["company"], j["source"], j["location"]) for j in found.jobs] == [
+        ("Mu", "smartrecruiters board", "Toronto, ON, ca")
+    ]

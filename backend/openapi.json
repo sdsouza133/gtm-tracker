@@ -4465,6 +4465,45 @@
      "text": {
       "type": "string",
       "title": "Text"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "",
+       "skipped",
+       "inbox",
+       "added",
+       "dismissed",
+       "tracked"
+      ],
+      "title": "Outcome",
+      "default": ""
+     },
+     "why": {
+      "type": "string",
+      "title": "Why",
+      "default": ""
+     },
+     "company": {
+      "type": "string",
+      "title": "Company",
+      "default": ""
+     },
+     "company_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Company Id"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title",
+      "default": ""
      }
     },
     "type": "object",
@@ -7257,6 +7296,10 @@
      "people_usd": {
       "type": "number",
       "title": "People Usd"
+     },
+     "posts_usd": {
+      "type": "number",
+      "title": "Posts Usd"
      }
     },
     "type": "object",
@@ -7279,7 +7322,8 @@
      "auto_add_fit",
      "auto_add_max",
      "people_per_company",
-     "people_usd"
+     "people_usd",
+     "posts_usd"
     ],
     "title": "RadarConfigOut"
    },
@@ -7529,6 +7573,19 @@
        }
       ],
       "title": "People Usd"
+     },
+     "posts_usd": {
+      "anyOf": [
+       {
+        "type": "number",
+        "maximum": 5.0,
+        "minimum": 0.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Posts Usd"
      }
     },
     "type": "object",
@@ -7610,6 +7667,16 @@
      "on_bench": {
       "type": "boolean",
       "title": "On Bench"
+     },
+     "contact": {
+      "type": "string",
+      "title": "Contact",
+      "default": ""
+     },
+     "post_url": {
+      "type": "string",
+      "title": "Post Url",
+      "default": ""
      }
     },
     "type": "object",

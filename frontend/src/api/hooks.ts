@@ -307,6 +307,7 @@ export function useUpdateProspect() {
 
 export type RadarState = S["RadarOut"];
 export type RadarItem = S["RadarItemOut"];
+export type HiringPost = S["HiringPost"];
 const RADAR = ["radar"] as const;
 const RUNNING_POLL_MS = 4000;
 

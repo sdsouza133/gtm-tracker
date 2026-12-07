@@ -180,3 +180,47 @@ def test_a_role_added_from_a_link_in_bio_site_gets_no_domain(radar_client: TestC
     company = db.get(Company, radar_client.post("/api/radar/items/li-1/add").json()["company_id"])
     assert company is not None
     assert company.domain is None
+
+
+def test_hiring_posts_show_what_became_of_them(radar_client: TestClient, db: Session) -> None:
+    acme = f.company(db, name="Acme")
+    contact = {"name": "Nia Example", "title": "Head of Growth", "linkedin": "https://www.linkedin.com/in/nia"}
+    item(db, "post-1", source="hiring post", contact=contact, post_url="https://www.linkedin.com/posts/nia_1")
+    added = item(db, "post-2", company="Kappa")
+    added.state, added.company_id = "added", acme.id
+    base = {"url": "u", "posted": "", "author_url": "", "headline": "", "recruiter": False, "text": "We're hiring"}
+    db.add(
+        Setting(
+            key="radar_posts",
+            value=[
+                {**base, "id": "1", "author": "Nia", "outcome": "inbox", "item_id": "post-1", "company": "Delta"},
+                {
+                    **base,
+                    "id": "2",
+                    "author": "Kai",
+                    "outcome": "inbox",
+                    "item_id": "post-2",
+                    "read": {"opening": True},
+                },
+                {**base, "id": "3", "author": "Lou", "outcome": "tracked", "company_id": acme.id, "title": "GTM Eng"},
+                {**base, "id": "4", "author": "Max", "outcome": "skipped", "why": "not an open role: advice post"},
+                {**base, "id": "5", "author": "Ned", "tries": 1},
+            ],
+        )
+    )
+    db.flush()
+    body = radar_client.get("/api/radar").json()
+    shown = {p["id"]: (p["outcome"], p["company_id"], p["why"]) for p in body["posts"]}
+    assert shown == {
+        "1": ("inbox", None, ""),
+        "2": ("added", acme.id, ""),  # added from the inbox since: it says so, with the company
+        "3": ("tracked", acme.id, ""),
+        "4": ("skipped", None, "not an open role: advice post"),
+        "5": ("", None, ""),  # not checked yet
+    }
+    first = next(i for i in body["items"] if i["id"] == "post-1")
+    assert (first["source"], first["contact"], first["post_url"]) == (
+        "hiring post",
+        "Nia Example · Head of Growth",
+        "https://www.linkedin.com/posts/nia_1",
+    )
