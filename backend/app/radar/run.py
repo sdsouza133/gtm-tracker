@@ -92,6 +92,7 @@ APPLY_WHY_POST = (
     "{who} posted {posted} on LinkedIn that they're hiring for it, found by the job radar. Apply today, then write to "
     "them and say you've applied.{link}"
 )
+NO_LOCATION_WARN = " The post doesn't say where the role is: check it's open to you in Toronto before applying."
 POST_TRIES = 2  # a poster's profile that treg fails to read this many times is given up on
 POST_BOARD_WORKERS = 4
 PostRole = tuple[dict[str, Any], dict[str, Any]]  # a hiring post, and the role it's about
@@ -503,7 +504,8 @@ def add_to_board(
         signals = [f"Open role: {item.title} (posted {posting['posted'] or 'recently'})"]
         if poster := _poster(j):
             signals.append(f"{poster} posted on LinkedIn that they're hiring for it: {j.get('post_url')}")
-        source = "a LinkedIn hiring post" if j.get("source") == hiring.SOURCE else "LinkedIn"
+        found_on = str(j.get("source") or "") or "LinkedIn"  # e.g. "wellfound.com (Google)" for a job-site result
+        source = "a LinkedIn hiring post" if found_on == hiring.SOURCE else found_on
         company = Company(
             name=item.company or "Unknown company",
             domain=domain if domain and company_with_domain(session, domain) is None else None,
@@ -756,14 +758,23 @@ class Placed:
     company_id: str | None
 
 
-def _apply_jobs(session: Session, jobs: list[dict[str, Any]], today: date) -> list[Placed]:
+def _apply_jobs(
+    session: Session,
+    jobs: list[dict[str, Any]],
+    today: date,
+    match: Callable[[dict[str, Any]], Company | None] | None = None,
+) -> list[Placed]:
     """Each role where it belongs: an Apply move at a tracked company (with the person who posted it, when a hiring
-    post found it), otherwise the inbox."""
-    index = Index(session)
-    have = set(session.scalars(select(RadarItem.id)))
+    post found it), otherwise the inbox. `match` finds a role's tracked company; by default an `Index` built for the
+    pass, which suits many roles (a few roles do better with `find_company`)."""
+    if not jobs:
+        return []
+    match = match or Index(session).match
+    ids = list({j["id"][:80] for j in jobs})
+    have = set(session.scalars(select(RadarItem.id).where(RadarItem.id.in_(ids))))
     placed = []
     for j in jobs:
-        c = index.match(j)
+        c = match(j)
         if c and c.stage is Stage.PARKED and c.parked_why in (ParkedWhy.STALE_ROLE, ParkedWhy.NOT_A_FIT):
             _relisted(c, j, today)
             _unpark(session, c, f"they re-listed a role: {j['title']}")
@@ -784,6 +795,8 @@ def _apply_jobs(session: Session, jobs: list[dict[str, Any]], today: date) -> li
                 if post
                 else APPLY_WHY_LINKEDIN.format(posted=when)
             )
+            if "no_location" in (j.get("flags") or []):
+                why += NO_LOCATION_WARN
             moved = apply_if_new(session, c, j["title"], j["url"], today, why)
             if moved:
                 where = "in a LinkedIn hiring post" if post else "on LinkedIn"
@@ -824,14 +837,15 @@ def _apply_found_jobs(session: Session, found: Searches, today: date, summary: d
 
 
 def _keep_posts(session: Session, found: Searches, summary: dict[str, Any]) -> None:
-    if not found.posts.meta:
-        return
+    """New hiring posts join the kept ones, and each is kept `POSTS_DAYS`, whether or not the post search ran, so a
+    post never outlives the inbox row it led to (`INBOX_DAYS`) and says it's still there."""
     now = datetime.now(UTC)
-    kept = {
-        p["id"]: p
-        for p in get_setting(session, "radar_posts", [])
-        if (_days_since(p.get("found_at"), now) or 0) <= POSTS_DAYS
-    }
+    stored = get_setting(session, "radar_posts", [])
+    kept = {p["id"]: p for p in stored if (_days_since(p.get("found_at"), now) or 0) <= POSTS_DAYS}
+    if not found.posts.meta:
+        if len(kept) != len(stored):
+            put_setting(session, "radar_posts", list(kept.values()))
+        return
     fresh = [dict(p, found_at=now.isoformat()) for p in found.posts.jobs if p["id"] not in kept]
     put_setting(session, "radar_posts", (fresh + list(kept.values()))[:POSTS_KEEP])
     summary.update(posts_scanned=found.posts.meta["scanned"], posts_new=len(fresh))
@@ -930,10 +944,14 @@ def _roles_in(todo: list[dict[str, Any]], spend: sources.Spend | None) -> tuple[
     return found, errors
 
 
-def _place(factory: sessionmaker[Session], found: list[PostRole], todo: list[dict[str, Any]], today: date) -> None:
-    """Each role where a LinkedIn role would go, what became of each post kept on it, in one transaction."""
+def _place(
+    factory: sessionmaker[Session], found: list[PostRole], todo: list[dict[str, Any]], today: date
+) -> list[Placed]:
+    """Each role where a LinkedIn role would go, what became of each post kept on it, in one transaction. Returns
+    where each role went."""
     with factory() as session:
-        for (post, _), p in zip(found, _apply_jobs(session, [job for _, job in found], today), strict=True):
+        placed = _apply_jobs(session, [job for _, job in found], today, lambda j: find_company(session, j))
+        for (post, _), p in zip(found, placed, strict=True):
             post["company_id"] = p.company_id
             if p.what == "held":
                 _skip(post, "the company is parked or rejected")
@@ -945,6 +963,7 @@ def _place(factory: sessionmaker[Session], found: list[PostRole], todo: list[dic
         latest = get_setting(session, "radar_posts", [])
         put_setting(session, "radar_posts", [by_id.get(p.get("id"), p) if isinstance(p, dict) else p for p in latest])
         session.commit()
+    return placed
 
 
 def qualify_posts(
@@ -966,29 +985,42 @@ def qualify_posts(
     read_error = _read_posts(tools.reader, todo)
     spend = sources.Spend(tools.treg, cfg.posts_usd) if tools.treg else None
     found, errors = _roles_in(todo, spend)
-    with factory() as session:
-        index = Index(session)
-        untracked = [n for n, (_, job) in enumerate(found) if index.match(job) is None]
+    with factory() as session:  # a few roles: an indexed lookup each, not every company read
+        untracked = [n for n, (_, job) in enumerate(found) if find_company(session, job) is None]
     for n, job in zip(untracked, _with_boards(tools.web, [found[n][1] for n in untracked]), strict=True):
         found[n] = (found[n][0], job)
     fitting = []
     for post, job in found:
         post.update(company=job["company"], title=job["title"])
         ok, why = judge(job, cfg)
+        if ok and job["fit"] < cfg.min_fit:
+            ok, why = False, f"not close enough to GTM engineering: {job['title']}"
         if ok:
             fitting.append((post, job))
         else:
             _skip(post, why)
-    _place(factory, fitting, todo, today)
+    placed = _place(factory, fitting, todo, today)
     done = [p for p in todo if p.get("outcome")]
     out.update(
         posts_checked=len(done),
         posts_roles=sum(p["outcome"] in ("tracked", "inbox") for p in done),
         posts_usd=round(spend.spent, 3) if spend else 0.0,
+        posts_moved=sum(p.what == "moved" for p in placed),
+        posts_inbox=sum(p.what == "inbox" for p in placed),
     )
     if waiting := len(todo) - len(done):
         out["posts_waiting"] = waiting
     return out, [e for e in (read_error, *errors) if e]
+
+
+def _add_posts(summary: dict[str, Any], got: dict[str, Any]) -> None:
+    """What the hiring posts came to, in the pass's summary: their roles count with the searches' (new at your
+    companies, new in the inbox), and what reading their authors cost with the rest."""
+    summary.update(got)
+    summary["linkedin_tracked"] += got.get("posts_moved", 0)
+    summary["moves_added"] += got.get("posts_moved", 0)
+    summary["inbox_new"] += got.get("posts_inbox", 0)
+    summary["spent_usd"] = round(summary["spent_usd"] + got["posts_usd"], 2)
 
 
 def apply_results(
@@ -1130,8 +1162,7 @@ def _run(factory: sessionmaker[Session], settings: Settings, tools: Tools, trigg
         if cfg.post_search:
             _step(factory, "reading hiring posts")
             got, post_errors = qualify_posts(factory, cfg, tools, today)
-            summary.update(got)
-            summary["spent_usd"] = round(summary["spent_usd"] + got["posts_usd"], 2)
+            _add_posts(summary, got)
             errors += post_errors
         if cfg.auto_add:
             _step(factory, "adding new companies and finding people")

@@ -238,12 +238,22 @@ def contact_from(post: dict[str, Any], profile: Profile, role: str) -> dict[str,
 
 
 def use_board(job: dict[str, Any], found: boards.BoardResult) -> dict[str, Any]:
-    """The company's own posting for the role, when its board has one: its title, place, pay and direct link beat what
-    the post says."""
-    best = next((p for p in found.postings if core_role(p["title"])), None)
+    """The company's own posting for the role, when its board shows which one it is: the posting the post links to,
+    or else the board's only GTM engineering role. Its title, place, pay and direct link then beat what the post says.
+    With several such roles and no link, which one the post means is a guess, so the role stays as the post tells it.
+
+    A US work-authorization requirement the post states stays with the role: the board's location says where the job
+    is, not who may take it. (`fits` lets it through only when that location is in Canada.)"""
+    core = [p for p in found.postings if core_role(p["title"])]
+    best = next((p for p in core if same_posting(p["url"], job["url"])), None)
+    if best is None and len(core) == 1:
+        best = core[0]
     if not found.board or best is None:
         return job
     location = best.get("location") or job["location"]
+    flags = flags_for(location, job["snippet"])
+    if "us_only" in (job.get("flags") or []) and "us_only" not in flags:
+        flags.append("us_only")
     return {
         **job,
         "title": best["title"],
@@ -253,6 +263,18 @@ def use_board(job: dict[str, Any], found: boards.BoardResult) -> dict[str, Any]:
         "url": best["url"],
         "apply_url": best["url"],
         "fit": title_score(best["title"]),
-        "flags": flags_for(location, job["snippet"]),
+        "flags": flags,
         "board": {"ats": found.board["ats"], "slug": found.board["slug"]},
     }
+
+
+def same_posting(posting: str, link: str) -> bool:
+    """A link to this posting: its page, or a page under it (".../<id>/application"). Not the board's own page above
+    it, which links to every posting."""
+    page, to = _page(posting), _page(link)
+    return bool(page and to) and (to == page or to.startswith(page + "/"))
+
+
+def _page(url: str) -> str:
+    u = re.sub(r"^https?://(www\.)?", "", (url or "").strip().lower())
+    return re.split(r"[?#]", u, maxsplit=1)[0].rstrip("/")

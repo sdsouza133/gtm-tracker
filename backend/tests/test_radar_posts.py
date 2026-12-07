@@ -1,7 +1,7 @@
 """Hiring posts into roles: Claude's reading (with a fake client), the helpers, and full radar passes against the
 database with treg, Claude and the web faked. Every person, company and post here is made up."""
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -174,6 +174,37 @@ def test_the_role_takes_the_company_board_posting_when_there_is_one() -> None:
     assert hiring.use_board(job, boards.BoardResult(None, [], "none")) is job
 
 
+def engineer(slug: str, n: str, location: str) -> dict[str, Any]:
+    return {"title": "GTM Engineer", "url": f"https://jobs.ashbyhq.com/{slug}/{n}", "location": location, "fit": 3}
+
+
+def test_with_several_gtm_roles_the_board_posting_is_the_one_the_post_links_to() -> None:
+    board = boards.BoardResult(
+        {"ats": "ashby", "slug": "mu", "url": "https://jobs.ashbyhq.com/mu"},
+        [engineer("mu", "nyc", "New York, NY"), engineer("mu", "yyz", "Toronto, ON")],
+        "",
+    )
+    post = stored("1", "Uma Example")
+    unlinked = hiring.role_from(post, verdict(location="Remote (North America)"), "Mu", "", None)
+    assert hiring.use_board(unlinked, board) is unlinked  # which one the post means would be a guess
+    linked = hiring.role_from(
+        post, verdict(job_url="https://jobs.ashbyhq.com/mu/yyz/application?src=li"), "Mu", "", None
+    )
+    assert hiring.use_board(linked, board)["location"] == "Toronto, ON"
+    to_board = hiring.role_from(post, verdict(job_url="https://jobs.ashbyhq.com/mu"), "Mu", "", None)
+    assert hiring.use_board(to_board, board) is to_board  # the board's own page links to every posting on it
+
+
+def test_the_post_asking_for_us_work_authorization_still_says_so_after_the_board() -> None:
+    text = "We're hiring a GTM engineer. " + "Lots about the team. " * 40 + "Must be authorized to work in the US."
+    post = stored("1", "Vic Example", text=text)
+    job = hiring.role_from(post, verdict(location=""), "Nu", "", None)
+    assert "us_only" in job["flags"]
+    assert "authorized" not in job["snippet"]  # past the snippet, which the board's flags are read from
+    board = boards.BoardResult({"ats": "ashby", "slug": "nu", "url": ""}, [engineer("nu", "1", "Remote")], "")
+    assert "us_only" in hiring.use_board(job, board)["flags"]
+
+
 # ----------------------------------------------------------------------------- full passes
 
 
@@ -243,6 +274,7 @@ def test_a_hiring_post_becomes_a_company_with_the_poster_to_write_to(
     assert (kept["outcome"], kept["company"], kept["item_id"]) == ("inbox", "Delta", "post-701")
     status = summary(db)
     assert (status["summary"]["posts_checked"], status["summary"]["posts_roles"]) == (1, 1)
+    assert (status["summary"]["inbox_new"], status["summary"]["auto_added"]) == (1, 1)  # counted with the searches'
     assert status["summary"]["posts_usd"] == pytest.approx(0.004)
     assert treg.tools().count(PROFILES) == 1
 
@@ -264,13 +296,55 @@ def test_a_post_at_a_company_you_track_is_an_apply_move_with_the_poster(
 
     apply = db.scalars(select(Move).where(Move.company_id == acme.id, Move.type == MoveType.APPLY)).one()
     assert apply.notes.startswith("Omar Example posted on ")
-    assert apply.notes.endswith(f"The post: {post['linkedinUrl']}")
+    assert f"The post: {post['linkedinUrl']}" in apply.notes
+    assert apply.notes.endswith(radar.NO_LOCATION_WARN)  # the post says nothing of where: check before applying
     omar = db.scalars(select(Person).where(Person.company_id == acme.id)).one()
     assert (omar.name, omar.role_in_hire) == ("Omar Example", RoleInHire.FOUNDER)
     assert db.get(RadarItem, "post-702") is None
     kept = posts_by_id(db)["702"]
     assert (kept["outcome"], kept["company_id"]) == ("tracked", acme.id)
     assert len(web.asked) == len(set(web.asked))  # its board is read once, by the pass itself, not again for the post
+    counts = summary(db)["summary"]
+    assert (counts["linkedin_tracked"], counts["moves_added"], counts["inbox_new"]) == (1, 1, 0)
+
+
+def test_a_post_role_under_the_lowest_fit_is_skipped(db: Session, factory: sessionmaker[Session]) -> None:
+    db.add(Setting(key="radar_config", value={"core_only": False, "min_fit": 3}))
+    db.commit()
+    treg = FakeTreg(
+        {
+            POST_SEARCH: {"elements": [linkedin_post("771", "Rae Example")]},
+            PROFILES: profiles({"rae-example": profile("Rae Example", "Rho")}),
+        }
+    )
+    run(factory, treg, FakeReader({"771": verdict(company="Rho", title="Revenue Operations Manager")}))
+    kept = posts_by_id(db)["771"]
+    assert (kept["outcome"], kept["why"]) == (
+        "skipped",
+        "not close enough to GTM engineering: Revenue Operations Manager",
+    )
+    assert db.get(RadarItem, "post-771") is None
+
+
+def test_hiring_posts_are_let_go_after_two_weeks_even_with_the_post_search_off(
+    db: Session, factory: sessionmaker[Session]
+) -> None:
+    now = datetime.now(UTC)
+    old, fresh = (now - timedelta(days=radar.POSTS_DAYS + 1)).isoformat(), now.isoformat()
+    db.add(Setting(key="radar_config", value={"post_search": False}))
+    db.add(
+        Setting(
+            key="radar_posts",
+            value=[
+                {"id": "old", "outcome": "inbox", "item_id": "post-old", "found_at": old},
+                {"id": "new", "outcome": "skipped", "found_at": fresh},
+            ],
+        )
+    )
+    db.commit()
+    run(factory, FakeTreg(), None)
+    assert list(posts_by_id(db)) == ["new"]  # gone before its inbox row is, so it never claims a role that's gone
+    assert radar.POSTS_DAYS < radar.INBOX_DAYS
 
 
 def test_posts_that_are_not_openings_at_the_posters_company_are_skipped_with_why(
@@ -457,6 +531,17 @@ def test_a_post_role_added_by_hand_saves_the_poster(db: Session, factory: sessio
         "https://www.linkedin.com/in/ana",
     )
     assert radar.save_contact(db, added.company, item.data, date(2026, 10, 26)) is False  # already there
+    assert added.company.research["jobs"]["note"] == "From a LinkedIn hiring post. Looking for their own job board."
+
+
+@pytest.mark.parametrize(("source", "said"), [("wellfound.com (Google)", "wellfound.com (Google)"), (None, "LinkedIn")])
+def test_a_role_added_by_hand_says_where_it_was_found(db: Session, source: str | None, said: str) -> None:
+    item = RadarItem(id="web-1", company="Sigma", title="GTM Engineer", url="https://wellfound.com/jobs/1", fit=3)
+    item.state, item.data = "new", {"source": source} if source else {}
+    db.add(item)
+    db.flush()
+    added = radar.add_to_board(db, item, date(2026, 10, 26))
+    assert added.company.research["jobs"]["note"] == f"From {said}. Looking for their own job board."
 
 
 def test_settings_carry_the_posts_budget() -> None:
