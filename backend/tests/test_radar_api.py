@@ -167,6 +167,52 @@ def test_a_role_matches_a_tracked_company_without_reading_them_all(db: Session) 
     assert radar.company_with_domain(db, "site.example") is by_site
 
 
+def test_a_linkedin_page_is_matched_whole_however_many_pages_start_the_same(db: Session) -> None:
+    for n in ("one", "two", "three", "four", "five", "six"):
+        f.company(db, name=f"Acme {n}", linkedin=f"https://www.linkedin.com/company/acme-{n}/")
+    acme = f.company(db, name="Acme Holdings", linkedin="https://www.linkedin.com/company/ACME/")
+    job = {"company": "Acme Robotics Inc.", "company_linkedin": "https://www.linkedin.com/company/acme"}
+    assert radar.find_company(db, job) is acme
+    assert radar.find_company(db, {"company_linkedin": "https://linkedin.com/company/acme_x"}) is None
+    assert radar.Index(db).match(job) is acme
+
+
+def two_cities(db: Session, web: FakeWeb, link: str) -> Move:
+    """A new company with the same role open in two cities on its board, and an Apply move linking to `link`."""
+    web.json_by_url.update(
+        ashby(
+            "delta",
+            ashby_job("GTM Engineer", "nyc", "New York, NY", "2026-10-26", descriptionPlain="We are delta.example"),
+            ashby_job("GTM Engineer", "yyz", "Toronto, ON", "2026-10-20"),
+        )
+    )
+    c = f.company(db, name="Delta Example", domain="delta.example")
+    return f.move(db, c, type=MoveType.APPLY, due=TODAY, url=link, notes="Apply today.")
+
+
+@pytest.mark.parametrize(
+    ("link", "after"),
+    [
+        ("https://jobs.ashbyhq.com/acme/yyz/application", "https://jobs.ashbyhq.com/acme/yyz"),
+        ("https://www.linkedin.com/posts/pat_hiring-123", "https://www.linkedin.com/posts/pat_hiring-123"),
+    ],
+)
+def test_the_board_search_never_swaps_the_apply_link_for_a_guess(
+    db: Session, connection: Connection, web: FakeWeb, link: str, after: str
+) -> None:
+    """New York is listed first. A move linking to the Toronto posting keeps it; a move whose link names neither keeps
+    its own link."""
+    move = two_cities(db, web, link)
+    factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+    radar.find_board_for(factory, web, move.company_id or "", "GTM Engineer", move.id, TODAY)
+    db.refresh(move)
+    assert "nyc" not in (move.url or "")
+    assert move.url == after
+    company = db.get(Company, move.company_id)
+    assert company is not None
+    assert [p["location"] for p in company.research["jobs"]["postings"]] == ["New York, NY", "Toronto, ON"]
+
+
 def test_a_link_in_bio_site_never_names_a_company(db: Session) -> None:
     """A company page whose "website" is a link-in-bio page (linktr.ee) shares that host with many companies."""
     f.company(db, name="Bio Co", domain="linktr.ee", website="https://linktr.ee/bioco")

@@ -436,8 +436,7 @@ def find_company(session: Session, job: dict[str, Any]) -> Company | None:
         if not value:
             continue
         if kind == "l":
-            rows = session.scalars(select(Company).where(Company.linkedin.ilike(f"%/company/{value}%")).limit(5))
-            hit = next((c for c in rows if linkedin_slug(c.linkedin or "") == value), None)
+            hit = company_with_page(session, value)
         elif kind == "d":
             hit = company_with_domain(session, value)
         elif kind == "n":
@@ -448,6 +447,15 @@ def find_company(session: Session, job: dict[str, Any]) -> Company | None:
         if hit is not None:
             return hit
     return None
+
+
+def company_with_page(session: Session, slug: str) -> Company | None:
+    """The company whose LinkedIn page is /company/<slug>, read so the slug ends there: "acme" is never "acme-one",
+    however many of those there are."""
+    like = slug.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    ends = (f"%/company/{like}", f"%/company/{like}/%", f"%/company/{like}?%", f"%/company/{like}#%")
+    rows = session.scalars(select(Company).where(or_(*(Company.linkedin.ilike(p, escape="\\") for p in ends))).limit(5))
+    return next((c for c in rows if linkedin_slug(c.linkedin or "") == slug), None)
 
 
 def company_with_domain(session: Session, domain: str) -> Company | None:
@@ -1276,6 +1284,18 @@ def default_tools(settings: Settings) -> Tools:
     )
 
 
+def direct_posting(postings: list[boards.Posting], title: str, link: str) -> boards.Posting | None:
+    """The board posting an Apply move is for: the one its link already points to, or else the board's only posting
+    with this title. With several (the same role in two cities) and nothing to tell them apart, the move keeps its
+    link rather than point at a guess."""
+    t = norm(title)
+    named = [
+        p for p in postings if "linkedin.com" not in p["url"] and t and (norm(p["title"]) in t or t in norm(p["title"]))
+    ]
+    linked = next((p for p in named if hiring.same_posting(p["url"], link)), None)
+    return linked or (named[0] if len(named) == 1 else None)
+
+
 def find_board_for(
     factory: sessionmaker[Session], web: boards.Http, company_id: str, title: str, move_id: str, today: date
 ) -> None:
@@ -1298,16 +1318,8 @@ def find_board_for(
         found.postings += [p for p in earlier if p["url"] not in known]
         first_seen = {p["url"]: p.get("first_seen", "") for p in earlier}
         c.research = {**c.research, "jobs": found.as_jobs([p["url"] for p in earlier], first_seen, today)}
-        t = norm(title)
-        direct = next(
-            (
-                p
-                for p in found.postings
-                if "linkedin.com" not in p["url"] and t and (norm(p["title"]) in t or t in norm(p["title"]))
-            ),
-            None,
-        )
         move = session.get(Move, move_id)
+        direct = direct_posting(found.postings, title, (move.url or "") if move is not None else "")
         if direct and move is not None and move.status is MoveStatus.OPEN:
             move.url = web_url(direct["url"]) or move.url
             move.notes = f"Direct link on their {found.board['ats'].title()} board. {move.notes}".strip()

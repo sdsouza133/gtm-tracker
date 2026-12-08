@@ -195,6 +195,39 @@ def test_with_several_gtm_roles_the_board_posting_is_the_one_the_post_links_to()
     assert hiring.use_board(to_board, board) is to_board  # the board's own page links to every posting on it
 
 
+@pytest.mark.parametrize(
+    ("link", "same"),
+    [
+        ("https://jobs.smartrecruiters.com/Mu/744000012345678-gtm-engineer?trid=li", True),  # the public link
+        ("https://jobs.smartrecruiters.com/mu/744000012345678", True),
+        ("https://careers.smartrecruiters.com/Mu/744000012345678/apply", True),
+        ("https://jobs.smartrecruiters.com/Mu/744000012345679-gtm-engineer", False),  # another posting
+        ("https://jobs.smartrecruiters.com/Nu/744000012345678-gtm-engineer", False),  # another company
+        ("https://jobs.smartrecruiters.com/Mu/7440000123456789", False),
+        ("https://jobs.smartrecruiters.com/Mu", False),  # the board
+    ],
+)
+def test_a_smartrecruiters_posting_is_its_company_and_number(link: str, *, same: bool) -> None:
+    assert hiring.same_posting("https://jobs.smartrecruiters.com/Mu/744000012345678", link) is same
+
+
+def test_a_post_linking_to_a_smartrecruiters_posting_gets_that_posting() -> None:
+    def sr(n: str, location: str) -> dict[str, Any]:
+        url = f"https://jobs.smartrecruiters.com/Mu/{n}"
+        return {"title": "GTM Engineer", "url": url, "location": location, "fit": 3}
+
+    board = boards.BoardResult(
+        {"ats": "smartrecruiters", "slug": "Mu", "url": ""},
+        [sr("744000012345601", "New York, NY"), sr("744000012345602", "Toronto, ON")],
+        "",
+    )
+    link = "https://jobs.smartrecruiters.com/Mu/744000012345602-gtm-engineer"
+    job = hiring.role_from(stored("1", "Uma Example"), verdict(location="", job_url=link), "Mu", "", None)
+    assert job["location"] == ""  # the post doesn't say where
+    placed = hiring.use_board(job, board)
+    assert (placed["location"], placed["url"]) == ("Toronto, ON", "https://jobs.smartrecruiters.com/Mu/744000012345602")
+
+
 def test_the_post_asking_for_us_work_authorization_still_says_so_after_the_board() -> None:
     text = "We're hiring a GTM engineer. " + "Lots about the team. " * 40 + "Must be authorized to work in the US."
     post = stored("1", "Vic Example", text=text)

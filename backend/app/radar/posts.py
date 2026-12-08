@@ -270,9 +270,16 @@ def use_board(job: dict[str, Any], found: boards.BoardResult) -> dict[str, Any]:
 
 def same_posting(posting: str, link: str) -> bool:
     """A link to this posting: its page, or a page under it (".../<id>/application"). Not the board's own page above
-    it, which links to every posting."""
+    it, which links to every posting. A SmartRecruiters posting is its company and number, whatever words its public
+    link adds after the number (".../744000012345678-gtm-engineer")."""
     page, to = _page(posting), _page(link)
+    ours, theirs = SMARTRECRUITERS_POSTING.match(page), SMARTRECRUITERS_POSTING.match(to)
+    if ours and theirs:
+        return ours.groups() == theirs.groups()
     return bool(page and to) and (to == page or to.startswith(page + "/"))
+
+
+SMARTRECRUITERS_POSTING = re.compile(r"(?:jobs|careers)\.smartrecruiters\.com/([^/]+)/(\d+)(?=[-/]|$)")
 
 
 def _page(url: str) -> str:
