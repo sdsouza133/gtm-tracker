@@ -177,6 +177,26 @@ def test_a_linkedin_page_is_matched_whole_however_many_pages_start_the_same(db: 
     assert radar.Index(db).match(job) is acme
 
 
+@pytest.mark.parametrize(
+    ("saved", "asked"),
+    [
+        (
+            "https://www.linkedin.com/company/soci%C3%A9t%C3%A9-exemple/",
+            "https://www.linkedin.com/company/société-exemple",
+        ),
+        (
+            "https://www.linkedin.com/company/société-exemple/",
+            "https://www.linkedin.com/company/soci%C3%A9t%C3%A9-exemple",
+        ),
+    ],
+)
+def test_a_linkedin_page_saved_as_a_browser_copies_it_is_the_same_page(db: Session, saved: str, asked: str) -> None:
+    page = f.company(db, name="Exemple Holding", linkedin=saved)
+    job = {"company": "Another Name Ltd", "company_linkedin": asked}
+    assert radar.find_company(db, job) is page
+    assert radar.Index(db).match(job) is page
+
+
 def two_cities(db: Session, web: FakeWeb, link: str) -> Move:
     """A new company with the same role open in two cities on its board, and an Apply move linking to `link`."""
     web.json_by_url.update(

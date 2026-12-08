@@ -24,6 +24,7 @@ A Postgres advisory lock makes sure only one pass runs at a time, across every c
 import logging
 import re
 import threading
+import urllib.parse
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -451,9 +452,14 @@ def find_company(session: Session, job: dict[str, Any]) -> Company | None:
 
 def company_with_page(session: Session, slug: str) -> Company | None:
     """The company whose LinkedIn page is /company/<slug>, read so the slug ends there: "acme" is never "acme-one",
-    however many of those there are."""
-    like = slug.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    ends = (f"%/company/{like}", f"%/company/{like}/%", f"%/company/{like}?%", f"%/company/{like}#%")
+    however many of those there are. A page saved as a browser copies it ("soci%C3%A9t%C3%A9") is the same page."""
+    forms = {slug, urllib.parse.quote(slug, safe="")}
+    likes = [s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") for s in forms]
+    ends = [
+        p
+        for like in likes
+        for p in (f"%/company/{like}", f"%/company/{like}/%", f"%/company/{like}?%", f"%/company/{like}#%")
+    ]
     rows = session.scalars(select(Company).where(or_(*(Company.linkedin.ilike(p, escape="\\") for p in ends))).limit(5))
     return next((c for c in rows if linkedin_slug(c.linkedin or "") == slug), None)
 
