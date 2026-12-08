@@ -10,7 +10,10 @@ everything in one transaction:
 - untouched companies (not started or bench, nothing done) are parked `ttl_days` after their role was posted, or after
   they were added when they have no role; one whose role is fresh again comes back. This also runs on its own once a
   day (`start_ttl_scheduler`), so it keeps rolling when the radar's schedule is off;
-- hiring posts are kept for two weeks for the daily research to qualify.
+- hiring posts are kept for two weeks.
+
+Then each new hiring post is read (see `qualify_posts`): an opening at the poster's own company becomes a role like
+any other, at a tracked company or in the inbox, with the poster as someone to write to.
 
 Then, unless `auto_add` is off, the strongest new inbox roles go straight on the board, each with the few people to
 write to, found on LinkedIn (see `auto_add`).
@@ -21,6 +24,7 @@ A Postgres advisory lock makes sure only one pass runs at a time, across every c
 import logging
 import re
 import threading
+import urllib.parse
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -32,12 +36,36 @@ from sqlalchemy import Connection, Engine, func, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
-from app.models import Company, Move, MoveStatus, MoveType, ParkedWhy, RadarItem, Setting, Stage
+from app.magnet.linkedin import PROFILES
+from app.models import (
+    Company,
+    Move,
+    MoveStatus,
+    MoveType,
+    ParkedWhy,
+    Person,
+    RadarItem,
+    RoleInHire,
+    Setting,
+    Stage,
+    Sureness,
+)
 from app.radar import boards, people, sources
-from app.radar.fit import RadarConfig, company_domain, domain_of, fits, is_overseas, linkedin_slug, norm, web_url
+from app.radar import posts as hiring
+from app.radar.fit import (
+    RadarConfig,
+    company_domain,
+    domain_of,
+    fits,
+    is_overseas,
+    judge,
+    linkedin_slug,
+    norm,
+    web_url,
+)
 from app.services.history import record
 from app.services.outreach import NewPerson, RuleError, add_person
-from app.treg import Caller, Treg
+from app.treg import Caller, Treg, TregError
 
 log = logging.getLogger("gtm_tracker.radar")
 
@@ -61,6 +89,19 @@ APPLY_WHY_BOARD = (
 APPLY_WHY_LINKEDIN = (
     "Posted {posted}, found by the job radar. Apply today, then email the hiring manager and say you've applied."
 )
+APPLY_WHY_POST = (
+    "{who} posted {posted} on LinkedIn that they're hiring for it, found by the job radar. Apply today, then write to "
+    "them and say you've applied.{link}"
+)
+NO_LOCATION_WARN = " The post doesn't say where the role is: check it's open to you in Toronto before applying."
+POST_TRIES = 2  # a poster's profile that treg fails to read this many times is given up on
+POST_BOARD_WORKERS = 4
+PostRole = tuple[dict[str, Any], dict[str, Any]]  # a hiring post, and the role it's about
+CONTACT_ROLE = {
+    "hiring manager": RoleInHire.HIRING_MANAGER,
+    "founder": RoleInHire.FOUNDER,
+    "recruiter": RoleInHire.RECRUITER,
+}
 FIND_THEM_NOTES = (
     "Their likely boss: Head of RevOps, VP Sales or Marketing, or the founder at a small company. Two lines: ask if "
     "you can send your 2-minute video on why you should be their GTM Engineer, then the one revenue idea you'd build "
@@ -309,7 +350,14 @@ class Searches:
     errors: list[str] = field(default_factory=list)
 
 
-def search_all(treg: Caller, web: boards.Http, cfg: RadarConfig, status: dict[str, Any], today: date) -> Searches:
+def search_all(
+    treg: Caller,
+    web: boards.Http,
+    cfg: RadarConfig,
+    status: dict[str, Any],
+    today: date,
+    reader: sources.HitReader | None = None,
+) -> Searches:
     now = datetime.now(UTC)
     out = Searches()
     window = sources.window_seconds(_days_since(status.get("last_linkedin_at"), now))
@@ -319,7 +367,7 @@ def search_all(treg: Caller, web: boards.Http, cfg: RadarConfig, status: dict[st
         out.linkedin = sources.Found(error=str(e))
     if cfg.ats_search:
         try:
-            out.ats = sources.search_ats(treg, web, cfg, max(1, round(window / 86400)), today)
+            out.ats = sources.search_ats(treg, web, cfg, max(1, round(window / 86400)), today, reader)
         except Exception as e:
             out.ats = sources.Found(error=str(e))
     if cfg.post_search:
@@ -389,8 +437,7 @@ def find_company(session: Session, job: dict[str, Any]) -> Company | None:
         if not value:
             continue
         if kind == "l":
-            rows = session.scalars(select(Company).where(Company.linkedin.ilike(f"%/company/{value}%")).limit(5))
-            hit = next((c for c in rows if linkedin_slug(c.linkedin or "") == value), None)
+            hit = company_with_page(session, value)
         elif kind == "d":
             hit = company_with_domain(session, value)
         elif kind == "n":
@@ -401,6 +448,20 @@ def find_company(session: Session, job: dict[str, Any]) -> Company | None:
         if hit is not None:
             return hit
     return None
+
+
+def company_with_page(session: Session, slug: str) -> Company | None:
+    """The company whose LinkedIn page is /company/<slug>, read so the slug ends there: "acme" is never "acme-one",
+    however many of those there are. A page saved as a browser copies it ("soci%C3%A9t%C3%A9") is the same page."""
+    forms = {slug, urllib.parse.quote(slug, safe="")}
+    likes = [s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") for s in forms]
+    ends = [
+        p
+        for like in likes
+        for p in (f"%/company/{like}", f"%/company/{like}/%", f"%/company/{like}?%", f"%/company/{like}#%")
+    ]
+    rows = session.scalars(select(Company).where(or_(*(Company.linkedin.ilike(p, escape="\\") for p in ends))).limit(5))
+    return next((c for c in rows if linkedin_slug(c.linkedin or "") == slug), None)
 
 
 def company_with_domain(session: Session, domain: str) -> Company | None:
@@ -448,11 +509,17 @@ def add_to_board(
         jobs["postings"] = [posting, *[p for p in jobs.get("postings") or [] if p.get("url") != item.url]]
         company.research = {**company.research, "jobs": jobs}
         if one_apply and (open_apply := matching_apply(session, company, item.title, item.url)) is not None:
+            save_contact(session, company, j, today)
             _mark_added(session, item, company, by)  # one Apply move per company: the open one stands
             return Added(company, open_apply, False)
     else:
         board = j.get("board")
         domain = company_domain(j.get("website") or "") or None
+        signals = [f"Open role: {item.title} (posted {posting['posted'] or 'recently'})"]
+        if poster := _poster(j):
+            signals.append(f"{poster} posted on LinkedIn that they're hiring for it: {j.get('post_url')}")
+        found_on = str(j.get("source") or "") or "LinkedIn"  # e.g. "wellfound.com (Google)" for a job-site result
+        source = "a LinkedIn hiring post" if found_on == hiring.SOURCE else found_on
         company = Company(
             name=item.company or "Unknown company",
             domain=domain if domain and company_with_domain(session, domain) is None else None,
@@ -468,7 +535,7 @@ def add_to_board(
                 "industry": j.get("industry", ""),
                 "salary_verdict": j.get("salary", ""),
                 "description": j.get("snippet", ""),
-                "signals": [f"Open role: {item.title} (posted {posting['posted'] or 'recently'})"],
+                "signals": signals,
                 "wave_label": "Found by the daily job radar",
                 "jobs": {
                     "board": {
@@ -481,7 +548,9 @@ def add_to_board(
                     "postings": [posting],
                     "seen": [item.url],
                     "checked_at": datetime.now(UTC).isoformat(),
-                    "note": "From their own job board." if board else "From LinkedIn. Looking for their own job board.",
+                    "note": "From their own job board."
+                    if board
+                    else f"From {source}. Looking for their own job board.",
                 },
             },
         )
@@ -497,7 +566,7 @@ def add_to_board(
         type=MoveType.APPLY,
         title=f"Apply: {item.title}"[:500],
         due=today,
-        notes=f"Found by {by}. Apply early: the first applicants get read.{warn}",
+        notes=f"Found by {by}. Apply early: the first applicants get read.{warn}{_posted_by(j)}",
         url=web_url(j.get("apply_url")) or web_url(item.url) or None,
     )
     session.add(apply_move)
@@ -510,8 +579,47 @@ def add_to_board(
             notes=FIND_THEM_NOTES,
         )
     )
+    save_contact(session, company, j, today)
     _mark_added(session, item, company, by)
     return Added(company, apply_move, new_company)
+
+
+def _poster(job: dict[str, Any]) -> str:
+    contact = job.get("contact") or {}
+    return " ".join(str(contact.get("name") or "").split())
+
+
+def _posted_by(job: dict[str, Any]) -> str:
+    poster = _poster(job)
+    return f" {poster} posted about it on LinkedIn: {job['post_url']}" if poster and job.get("post_url") else ""
+
+
+def save_contact(session: Session, company: Company, job: dict[str, Any], today: date) -> bool:
+    """The person who posted the role, saved at the company with their part in the hire and a reach-out of their own.
+    Someone already there (same LinkedIn profile or name) is left as they are."""
+    contact = job.get("contact") or {}
+    name = _poster(job)
+    if not name:
+        return False
+    linkedin = web_url(contact.get("linkedin")).split("?")[0] or None
+    if linkedin and session.scalar(
+        select(Person.id).where(Person.company_id == company.id, Person.linkedin == linkedin).limit(1)
+    ):
+        return False
+    new = NewPerson(
+        company_id=company.id,
+        name=name[:200],
+        title=" ".join(str(contact.get("title") or "").split())[:300],
+        linkedin=linkedin[:500] if linkedin else None,
+        role_in_hire=CONTACT_ROLE.get(str(contact.get("role") or ""), RoleInHire.POSTER),
+        sureness=Sureness.LIKELY,
+        why=f"Posted on LinkedIn that they're hiring for {job.get('title') or 'a GTM engineer'}: {job.get('post_url')}",
+    )
+    try:
+        add_person(session, new, today)
+    except RuleError:
+        return False
+    return True
 
 
 def _mark_added(session: Session, item: RadarItem, company: Company, by: str) -> None:
@@ -542,7 +650,8 @@ def auto_add(
     factory: sessionmaker[Session], cfg: RadarConfig, tools: "Tools", today: date, since: str
 ) -> dict[str, Any]:
     """This pass's strongest new inbox roles go straight on the board: the role itself (`auto_add_fit`), not at a
-    benched company and not asking for US work authorization, at most `auto_add_max`. Each new company gets up to
+    benched company, not asking for US work authorization and not a hiring post that doesn't say where the role is,
+    at most `auto_add_max`. Each new company gets up to
     `people_per_company` people to write to from LinkedIn (all of them within `people_usd`) and a look for its own job
     board. The rest stay in the inbox."""
     out: dict[str, Any] = {"auto_added": 0, "people_added": 0, "people_usd": 0.0}
@@ -557,7 +666,7 @@ def auto_add(
             )
             if str((item.data or {}).get("found_at") or "") >= since
             and not (item.data or {}).get("on_bench")
-            and "us_only" not in ((item.data or {}).get("flags") or [])
+            and not {"us_only", "no_location"} & set((item.data or {}).get("flags") or [])
         ]
         fresh.sort(key=lambda i: (i.posted or date.min, i.id), reverse=True)
         added: list[_OnBoard] = []
@@ -653,28 +762,65 @@ def _relisted(c: Company, job: dict[str, Any], today: date) -> None:
     c.research = {**c.research, "relisted": max(c.research.get("relisted") or "", day)}
 
 
-def _apply_found_jobs(session: Session, found: Searches, today: date, summary: dict[str, Any]) -> None:
-    index = Index(session)
-    have = set(session.scalars(select(RadarItem.id)))
-    linkedin_urls = {x["url"] for x in found.linkedin.jobs}
-    for j in found.linkedin.jobs + [j for j in found.ats.jobs if j["url"] not in linkedin_urls]:
-        c = index.match(j)
+@dataclass(frozen=True)
+class Placed:
+    """Where `_apply_jobs` put a role: "moved" (a new Apply move at a tracked company), "tracked" (the company has
+    one for it already), "held" (the company is parked or rejected), "inbox", or "seen" (in the radar already)."""
+
+    job: dict[str, Any]
+    what: str
+    company_id: str | None
+
+
+def _apply_jobs(
+    session: Session,
+    jobs: list[dict[str, Any]],
+    today: date,
+    match: Callable[[dict[str, Any]], Company | None] | None = None,
+) -> list[Placed]:
+    """Each role where it belongs: an Apply move at a tracked company (with the person who posted it, when a hiring
+    post found it), otherwise the inbox. `match` finds a role's tracked company; by default an `Index` built for the
+    pass, which suits many roles (a few roles do better with `find_company`)."""
+    if not jobs:
+        return []
+    match = match or Index(session).match
+    ids = list({j["id"][:80] for j in jobs})
+    have = set(session.scalars(select(RadarItem.id).where(RadarItem.id.in_(ids))))
+    placed = []
+    for j in jobs:
+        c = match(j)
         if c and c.stage is Stage.PARKED and c.parked_why in (ParkedWhy.STALE_ROLE, ParkedWhy.NOT_A_FIT):
             _relisted(c, j, today)
             _unpark(session, c, f"they re-listed a role: {j['title']}")
         if c and c.stage in (Stage.REJECTED, Stage.PARKED):
+            placed.append(Placed(j, "held", c.id))
             continue
         if c:  # a fresh role keeps the company in play: the TTL counts from it, so this pass won't park it
             _relisted(c, j, today)
         if c and c.stage is not Stage.BENCH:
-            why = APPLY_WHY_LINKEDIN.format(posted=f"on {j['posted']}" if j.get("posted") else "recently")
-            if apply_if_new(session, c, j["title"], j["url"], today, why):
-                summary["linkedin_tracked"] += 1
-                summary["moves_added"] += 1
-                record(session, "radar", f"{c.name}: new role on LinkedIn: {j['title']}", company_id=c.id)
+            post = j.get("source") == hiring.SOURCE
+            when = f"on {j['posted']}" if j.get("posted") else "recently"
+            why = (
+                APPLY_WHY_POST.format(
+                    who=_poster(j) or "Someone there",
+                    posted=when,
+                    link=f" The post: {j['post_url']}" if j.get("post_url") else "",
+                )
+                if post
+                else APPLY_WHY_LINKEDIN.format(posted=when)
+            )
+            if "no_location" in (j.get("flags") or []):
+                why += NO_LOCATION_WARN
+            moved = apply_if_new(session, c, j["title"], j["url"], today, why)
+            if moved:
+                where = "in a LinkedIn hiring post" if post else "on LinkedIn"
+                record(session, "radar", f"{c.name}: new role {where}: {j['title']}", company_id=c.id)
+            save_contact(session, c, j, today)
+            placed.append(Placed(j, "moved" if moved else "tracked", c.id))
             continue
         item_id = j["id"][:80]
         if item_id in have:
+            placed.append(Placed(j, "seen", c.id if c else None))
             continue
         have.add(item_id)
         session.add(
@@ -691,21 +837,204 @@ def _apply_found_jobs(session: Session, found: Searches, today: date, summary: d
                 | {"found_at": datetime.now(UTC).isoformat(), "on_bench": bool(c)},
             )
         )
-        summary["inbox_new"] += 1
+        placed.append(Placed(j, "inbox", c.id if c else None))
+    return placed
+
+
+def _apply_found_jobs(session: Session, found: Searches, today: date, summary: dict[str, Any]) -> None:
+    linkedin_urls = {x["url"] for x in found.linkedin.jobs}
+    jobs = found.linkedin.jobs + [j for j in found.ats.jobs if j["url"] not in linkedin_urls]
+    for p in _apply_jobs(session, jobs, today):
+        summary["linkedin_tracked"] += p.what == "moved"
+        summary["moves_added"] += p.what == "moved"
+        summary["inbox_new"] += p.what == "inbox"
 
 
 def _keep_posts(session: Session, found: Searches, summary: dict[str, Any]) -> None:
-    if not found.posts.meta:
-        return
+    """New hiring posts join the kept ones, and each is kept `POSTS_DAYS`, whether or not the post search ran, so a
+    post never outlives the inbox row it led to (`INBOX_DAYS`) and says it's still there."""
     now = datetime.now(UTC)
-    kept = {
-        p["id"]: p
-        for p in get_setting(session, "radar_posts", [])
-        if (_days_since(p.get("found_at"), now) or 0) <= POSTS_DAYS
-    }
+    stored = get_setting(session, "radar_posts", [])
+    kept = {p["id"]: p for p in stored if (_days_since(p.get("found_at"), now) or 0) <= POSTS_DAYS}
+    if not found.posts.meta:
+        if len(kept) != len(stored):
+            put_setting(session, "radar_posts", list(kept.values()))
+        return
     fresh = [dict(p, found_at=now.isoformat()) for p in found.posts.jobs if p["id"] not in kept]
     put_setting(session, "radar_posts", (fresh + list(kept.values()))[:POSTS_KEEP])
     summary.update(posts_scanned=found.posts.meta["scanned"], posts_new=len(fresh))
+
+
+# ----------------------------------------------------------------------------- hiring posts into roles
+
+
+def _skip(post: dict[str, Any], why: str) -> None:
+    post.update(outcome="skipped", why=why.strip().rstrip(":").strip()[:300])
+
+
+def _read_posts(reader: hiring.Reader, posts: list[dict[str, Any]]) -> str:
+    """Claude's verdict on each post it hasn't read, kept on the post. Returns why it stopped early, or ""."""
+    unread = [p for p in posts if "read" not in p]
+    for start in range(0, len(unread), hiring.BATCH):
+        batch = unread[start : start + hiring.BATCH]
+        try:
+            verdicts = reader.read(batch)
+        except hiring.ReadError as e:  # the batches read before it keep their verdicts
+            return str(e)
+        for n, post in enumerate(batch):
+            if (v := verdicts.get(n)) is not None:
+                post["read"] = v.model_dump(exclude={"i"})
+    return ""
+
+
+def _why_not(verdict: dict[str, Any]) -> str:
+    """Why Claude's verdict rules a post out, or "" when it's an opening at the author's own company."""
+    if not verdict.get("opening"):
+        return f"not an open role: {verdict.get('reason') or ''}"
+    if not verdict.get("own_company"):
+        return f"not hiring for their own company: {verdict.get('reason') or ''}"
+    return ""
+
+
+def _post_role(post: dict[str, Any], spend: sources.Spend | None) -> tuple[dict[str, Any] | None, str]:
+    """The role a post Claude read is about, with who posted it, and treg's error if reading the author failed. No
+    role and no outcome on the post means it waits for the next pass: no budget left, or treg failed."""
+    v = post["read"]
+    why = _why_not(v)
+    page = hiring.company_page(post)
+    company = " ".join(str(v.get("company") or post.get("author") or "").split()) if page else ""
+    url = web_url(post.get("author_url"))
+    if page and company and not why:  # the company's own page: the company itself, and no one to save
+        return hiring.role_from(post, v, company, page, None), ""
+    if why or page or not url:
+        _skip(post, why or ("no company name" if page else "no link to who posted it"))
+        return None, ""
+    if spend is None or not spend.affords(PROFILES):
+        return None, ""
+    try:
+        profile = hiring.read_author(spend, url)
+    except TregError as e:
+        post["tries"] = int(post.get("tries") or 0) + 1
+        if post["tries"] >= POST_TRIES:
+            _skip(post, "couldn't read their LinkedIn profile")
+        return None, f"Couldn't read who wrote a hiring post: {e}"[:300]
+    named = " ".join(str(v.get("company") or "").split())
+    if profile is None or not profile.company:
+        _skip(post, "their LinkedIn profile shows no current job")
+    elif named and not hiring.same_company(named, profile.company):
+        _skip(post, f"works at {profile.company}, not {named}")
+    else:
+        contact = hiring.contact_from(post, profile, str(v.get("author_role") or "other"))
+        return hiring.role_from(post, v, profile.company, profile.company_linkedin, contact), ""
+    return None, ""
+
+
+def _with_boards(web: boards.Http, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each role with the company's own posting for it, when their job board has one."""
+
+    def one(job: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return hiring.use_board(job, boards.find_jobs(web, job["company"], "", job["url"], job["title"]))
+        except Exception:
+            log.exception("job board lookup failed for %s", job["company"])
+            return job
+
+    with ThreadPoolExecutor(max_workers=POST_BOARD_WORKERS) as pool:
+        return list(pool.map(one, jobs))
+
+
+def _roles_in(todo: list[dict[str, Any]], spend: sources.Spend | None) -> tuple[list[PostRole], list[str]]:
+    """The role behind each post Claude has read, as far as the budget for reading authors goes."""
+    found: list[PostRole] = []
+    errors: list[str] = []
+    for post in todo:
+        if "read" not in post:
+            continue
+        job, error = _post_role(post, None if errors else spend)
+        if error:  # treg failed: the other authors wait for the next pass
+            errors.append(error)
+        if job is not None:
+            found.append((post, job))
+    return found, errors
+
+
+def _place(
+    factory: sessionmaker[Session], found: list[PostRole], todo: list[dict[str, Any]], today: date
+) -> list[Placed]:
+    """Each role where a LinkedIn role would go, what became of each post kept on it, in one transaction. Returns
+    where each role went."""
+    with factory() as session:
+        placed = _apply_jobs(session, [job for _, job in found], today, lambda j: find_company(session, j))
+        for (post, _), p in zip(found, placed, strict=True):
+            post["company_id"] = p.company_id
+            if p.what == "held":
+                _skip(post, "the company is parked or rejected")
+            elif p.what in ("moved", "tracked"):
+                post["outcome"] = "tracked"
+            else:
+                post.update(outcome="inbox", item_id=p.job["id"][:80])
+        by_id = {p["id"]: p for p in todo}
+        latest = get_setting(session, "radar_posts", [])
+        put_setting(session, "radar_posts", [by_id.get(p.get("id"), p) if isinstance(p, dict) else p for p in latest])
+        session.commit()
+    return placed
+
+
+def qualify_posts(
+    factory: sessionmaker[Session], cfg: RadarConfig, tools: "Tools", today: date
+) -> tuple[dict[str, Any], list[str]]:
+    """The hiring posts not checked yet become roles (see `app.radar.posts`): Claude reads the posts it hasn't read,
+    treg reads their authors' profiles within `posts_usd`, the company's own job board is checked for the posting, and
+    each role that fits goes where a LinkedIn role would. Each post keeps what became of it; one that waits (no budget
+    left, or treg failed) is tried again on the next pass. Returns counts for the summary, and errors."""
+    out: dict[str, Any] = {"posts_checked": 0, "posts_roles": 0, "posts_usd": 0.0}
+    with factory() as session:
+        stored = [dict(p) for p in get_setting(session, "radar_posts", []) if isinstance(p, dict) and p.get("id")]
+    todo = [p for p in stored if not p.get("outcome")]
+    if not todo:
+        return out, []
+    if tools.reader is None:
+        out["posts_unread"] = len(todo)
+        return out, []
+    read_error = _read_posts(tools.reader, todo)
+    spend = sources.Spend(tools.treg, cfg.posts_usd) if tools.treg else None
+    found, errors = _roles_in(todo, spend)
+    with factory() as session:  # a few roles: an indexed lookup each, not every company read
+        untracked = [n for n, (_, job) in enumerate(found) if find_company(session, job) is None]
+    for n, job in zip(untracked, _with_boards(tools.web, [found[n][1] for n in untracked]), strict=True):
+        found[n] = (found[n][0], job)
+    fitting = []
+    for post, job in found:
+        post.update(company=job["company"], title=job["title"])
+        ok, why = judge(job, cfg)
+        if ok and job["fit"] < cfg.min_fit:
+            ok, why = False, f"not close enough to GTM engineering: {job['title']}"
+        if ok:
+            fitting.append((post, job))
+        else:
+            _skip(post, why)
+    placed = _place(factory, fitting, todo, today)
+    done = [p for p in todo if p.get("outcome")]
+    out.update(
+        posts_checked=len(done),
+        posts_roles=sum(p["outcome"] in ("tracked", "inbox") for p in done),
+        posts_usd=round(spend.spent, 3) if spend else 0.0,
+        posts_moved=sum(p.what == "moved" for p in placed),
+        posts_inbox=sum(p.what == "inbox" for p in placed),
+    )
+    if waiting := len(todo) - len(done):
+        out["posts_waiting"] = waiting
+    return out, [e for e in (read_error, *errors) if e]
+
+
+def _add_posts(summary: dict[str, Any], got: dict[str, Any]) -> None:
+    """What the hiring posts came to, in the pass's summary: their roles count with the searches' (new at your
+    companies, new in the inbox), and what reading their authors cost with the rest."""
+    summary.update(got)
+    summary["linkedin_tracked"] += got.get("posts_moved", 0)
+    summary["moves_added"] += got.get("posts_moved", 0)
+    summary["inbox_new"] += got.get("posts_inbox", 0)
+    summary["spent_usd"] = round(summary["spent_usd"] + got["posts_usd"], 2)
 
 
 def apply_results(
@@ -730,7 +1059,7 @@ def apply_results(
     if meta := found.linkedin.meta:
         summary.update(linkedin_searches=meta["searches"], linkedin_scanned=meta["scanned"], linkedin_kept=meta["kept"])
     if meta := found.ats.meta:
-        summary.update(ats_boards=meta["boards"], ats_kept=meta["kept"])
+        summary.update(ats_boards=meta["boards"], ats_kept=meta["kept"], ats_sites=meta.get("sites", 0))
     summary["spent_usd"] = round(
         float(found.linkedin.meta.get("spent_usd", 0))
         + float(found.ats.meta.get("charged_usd", 0))
@@ -748,9 +1077,14 @@ def describe(summary: dict[str, Any], errors: list[str]) -> str:
     if "linkedin_scanned" in summary:
         bits.append(f"LinkedIn: {summary['linkedin_kept']} GTM roles out of {summary['linkedin_scanned']} scanned")
     if "ats_boards" in summary:
-        bits.append(f"company job boards: {summary['ats_kept']} GTM roles on {summary['ats_boards']} boards")
+        sites = f" and {summary['ats_sites']} job-site results" if summary.get("ats_sites") else ""
+        bits.append(f"company job boards: {summary['ats_kept']} GTM roles on {summary['ats_boards']} boards{sites}")
     if "posts_scanned" in summary:
         bits.append(f"hiring posts: {summary['posts_new']} new out of {summary['posts_scanned']} scanned")
+    if summary.get("posts_checked"):
+        bits.append(f"{summary['posts_roles']} of {summary['posts_checked']} hiring posts checked are open roles")
+    if summary.get("posts_unread"):
+        bits.append(f"{summary['posts_unread']} hiring posts wait for ANTHROPIC_API_KEY to be read")
     if summary.get("auto_added"):
         bits.insert(1, f"{summary['auto_added']} added to the board with {summary['people_added']} people to write to")
     return "Job radar: " + ", ".join(bits) + (f". {' '.join(errors)}" if errors else "")
@@ -762,6 +1096,7 @@ class Tools:
 
     web: boards.Http
     treg: Caller | None
+    reader: hiring.Reader | None = None  # Claude, reading hiring posts
 
 
 @contextmanager
@@ -833,10 +1168,16 @@ def _run(factory: sessionmaker[Session], settings: Settings, tools: Tools, trigg
         checks = check_boards(tools.web, tracked, today, cfg.min_fit)
         if tools.treg:
             _step(factory, "searching LinkedIn and job boards")
-        found = search_all(tools.treg, tools.web, cfg, status, today) if tools.treg else Searches()
+        found = search_all(tools.treg, tools.web, cfg, status, today, tools.reader) if tools.treg else Searches()
         with factory() as session:
             summary = apply_results(session, cfg, checks, found, today)
             session.commit()
+        errors = list(found.errors)
+        if cfg.post_search:
+            _step(factory, "reading hiring posts")
+            got, post_errors = qualify_posts(factory, cfg, tools, today)
+            _add_posts(summary, got)
+            errors += post_errors
         if cfg.auto_add:
             _step(factory, "adding new companies and finding people")
             summary.update(auto_add(factory, cfg, tools, today, started_at))
@@ -849,14 +1190,14 @@ def _run(factory: sessionmaker[Session], settings: Settings, tools: Tools, trigg
                 last_run_at=datetime.now(UTC).isoformat(),
                 last_run_date=today.isoformat(),
                 summary=summary,
-                error=" ".join(found.errors),
+                error=" ".join(errors),
             )
             if tools.treg and not found.errors:
                 status["last_linkedin_at"] = started_at
             if found.posts.meta and not found.posts.error:
                 status["last_posts_at"] = started_at
             put_setting(session, "radar_status", status)
-            record(session, "radar", describe(summary, found.errors))
+            record(session, "radar", describe(summary, errors))
             session.commit()
     except Exception as e:
         log.exception("radar pass failed")
@@ -941,7 +1282,24 @@ def start_ttl_scheduler(factory: sessionmaker[Session], settings: Settings) -> t
 
 def default_tools(settings: Settings) -> Tools:
     token = settings.treg_token.get_secret_value().strip() if settings.treg_token else ""
-    return Tools(web=boards.Web(), treg=Treg(token) if token else None)
+    key = settings.anthropic_api_key.get_secret_value().strip() if settings.anthropic_api_key else ""
+    return Tools(
+        web=boards.Web(),
+        treg=Treg(token) if token else None,
+        reader=hiring.PostReader(key, settings.radar_post_model) if key else None,
+    )
+
+
+def direct_posting(postings: list[boards.Posting], title: str, link: str) -> boards.Posting | None:
+    """The board posting an Apply move is for: the one its link already points to, or else the board's only posting
+    with this title. With several (the same role in two cities) and nothing to tell them apart, the move keeps its
+    link rather than point at a guess."""
+    t = norm(title)
+    named = [
+        p for p in postings if "linkedin.com" not in p["url"] and t and (norm(p["title"]) in t or t in norm(p["title"]))
+    ]
+    linked = next((p for p in named if hiring.same_posting(p["url"], link)), None)
+    return linked or (named[0] if len(named) == 1 else None)
 
 
 def find_board_for(
@@ -966,16 +1324,8 @@ def find_board_for(
         found.postings += [p for p in earlier if p["url"] not in known]
         first_seen = {p["url"]: p.get("first_seen", "") for p in earlier}
         c.research = {**c.research, "jobs": found.as_jobs([p["url"] for p in earlier], first_seen, today)}
-        t = norm(title)
-        direct = next(
-            (
-                p
-                for p in found.postings
-                if "linkedin.com" not in p["url"] and t and (norm(p["title"]) in t or t in norm(p["title"]))
-            ),
-            None,
-        )
         move = session.get(Move, move_id)
+        direct = direct_posting(found.postings, title, (move.url or "") if move is not None else "")
         if direct and move is not None and move.status is MoveStatus.OPEN:
             move.url = web_url(direct["url"]) or move.url
             move.notes = f"Direct link on their {found.board['ats'].title()} board. {move.notes}".strip()

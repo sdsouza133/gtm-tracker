@@ -618,6 +618,7 @@ class RadarConfigPatch(BaseModel):
     auto_add_max: int | None = Field(default=None, ge=0, le=50)
     people_per_company: int | None = Field(default=None, ge=0, le=10)
     people_usd: float | None = Field(default=None, ge=0, le=5)
+    posts_usd: float | None = Field(default=None, ge=0, le=5)
 
 
 class RadarConfigOut(BaseModel):
@@ -640,6 +641,7 @@ class RadarConfigOut(BaseModel):
     auto_add_max: int
     people_per_company: int
     people_usd: float
+    posts_usd: float
 
 
 class RadarItemOut(BaseModel):
@@ -657,6 +659,11 @@ class RadarItemOut(BaseModel):
     source: str
     snippet: str
     on_bench: bool
+    contact: str = ""  # who posted it, for a role from a hiring post: their name and title
+    post_url: str = ""
+
+
+PostOutcome = Literal["", "skipped", "inbox", "added", "dismissed", "tracked"]
 
 
 class HiringPost(BaseModel):
@@ -668,6 +675,13 @@ class HiringPost(BaseModel):
     headline: str
     recruiter: bool
     text: str
+    # What the radar made of it: "" until it's read; "tracked" is a role at a company you track, "inbox", "added" and
+    # "dismissed" follow the role in the inbox, and "skipped" says why in `why`.
+    outcome: PostOutcome = ""
+    why: str = ""
+    company: str = ""
+    company_id: str | None = None
+    title: str = ""
 
 
 class RadarOut(BaseModel):

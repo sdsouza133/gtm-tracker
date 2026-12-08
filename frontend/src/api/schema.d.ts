@@ -1506,6 +1506,29 @@ export interface components {
             recruiter: boolean;
             /** Text */
             text: string;
+            /**
+             * Outcome
+             * @default
+             * @enum {string}
+             */
+            outcome?: "" | "skipped" | "inbox" | "added" | "dismissed" | "tracked";
+            /**
+             * Why
+             * @default
+             */
+            why?: string;
+            /**
+             * Company
+             * @default
+             */
+            company?: string;
+            /** Company Id */
+            company_id?: string | null;
+            /**
+             * Title
+             * @default
+             */
+            title?: string;
         };
         /** Icp */
         Icp: {
@@ -2421,6 +2444,8 @@ export interface components {
             people_per_company: number;
             /** People Usd */
             people_usd: number;
+            /** Posts Usd */
+            posts_usd: number;
         };
         /**
          * RadarConfigPatch
@@ -2465,6 +2490,8 @@ export interface components {
             people_per_company?: number | null;
             /** People Usd */
             people_usd?: number | null;
+            /** Posts Usd */
+            posts_usd?: number | null;
         };
         /** RadarItemOut */
         RadarItemOut: {
@@ -2496,6 +2523,16 @@ export interface components {
             snippet: string;
             /** On Bench */
             on_bench: boolean;
+            /**
+             * Contact
+             * @default
+             */
+            contact?: string;
+            /**
+             * Post Url
+             * @default
+             */
+            post_url?: string;
         };
         /** RadarOut */
         RadarOut: {

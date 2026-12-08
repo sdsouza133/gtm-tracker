@@ -4,6 +4,8 @@ made up."""
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.radar.posts import PostVerdict, ReadError
+
 
 class FakeWeb:
     """Answers board API URLs from a dict; anything else is a 404."""
@@ -74,3 +76,94 @@ def job_details(**by_id: dict[str, Any]) -> Any:
         return {"element": {**element, **by_id.get(job_id, {})}}
 
     return reply
+
+
+def verdict(**kw: Any) -> dict[str, Any]:
+    """Claude's verdict on a hiring post: an opening at the author's own company unless `kw` says otherwise."""
+    return {
+        "opening": True,
+        "own_company": True,
+        "company": "",
+        "title": "GTM Engineer",
+        "location": "Remote (North America)",
+        "pay": "",
+        "job_url": "",
+        "author_role": "hiring manager",
+        "reason": "hiring for their team",
+        **kw,
+    }
+
+
+class FakeReader:
+    """Claude, faked: a verdict for each hiring post by its id, and for each job-site search result by its link. A
+    post or result it has no verdict for is skipped, as Claude may skip one."""
+
+    def __init__(
+        self,
+        posts: dict[str, dict[str, Any]] | None = None,
+        hits: dict[str, dict[str, Any]] | None = None,
+        *,
+        fail: bool = False,
+    ) -> None:
+        self.posts = posts or {}
+        self.hits = hits or {}
+        self.fail = fail
+        self.read_calls: list[list[str]] = []
+        self.hit_calls: list[list[str]] = []
+
+    def read(self, posts: list[dict[str, Any]]) -> dict[int, PostVerdict]:
+        self.read_calls.append([p["id"] for p in posts])
+        if self.fail:
+            raise ReadError("Claude couldn't read the hiring posts: APIConnectionError")
+        return {n: PostVerdict(i=n, **self.posts[p["id"]]) for n, p in enumerate(posts) if p["id"] in self.posts}
+
+    def read_hits(self, hits: list[dict[str, str]]) -> dict[int, dict[str, Any]]:
+        self.hit_calls.append([h["url"] for h in hits])
+        if self.fail:
+            raise ReadError("Claude couldn't read the job search results: APIConnectionError")
+        return {n: self.hits[h["url"]] for n, h in enumerate(hits) if h["url"] in self.hits}
+
+
+def linkedin_post(
+    post_id: str,
+    author: str,
+    *,
+    headline: str = "Head of Growth",
+    author_url: str = "",
+    text: str = "We're hiring a GTM engineer to build our outbound engine. DM me.",
+) -> dict[str, Any]:
+    """A post as LinkedIn's post search lists it, posted today."""
+    slug = author.lower().replace(" ", "-")
+    return {
+        "id": post_id,
+        "linkedinUrl": f"https://www.linkedin.com/posts/{slug}_activity-{post_id}",
+        "content": text,
+        "postedAt": {"date": datetime.now(UTC).isoformat()},
+        "author": {
+            "name": author,
+            "info": headline,
+            "linkedinUrl": author_url or f"https://www.linkedin.com/in/{slug}",
+        },
+    }
+
+
+def profile(name: str, company: str, title: str = "Head of Growth") -> dict[str, Any]:
+    """A LinkedIn profile as treg's profile reader returns it."""
+    first, _, last = name.partition(" ")
+    slug = company.lower().replace(" ", "-")
+    position = {
+        "position": title,
+        "companyName": company,
+        "companyLinkedinUrl": f"https://www.linkedin.com/company/{slug}",
+    }
+    return {
+        "element": {
+            "id": f"ACoAA{name.replace(' ', '')}",
+            "publicIdentifier": name.lower().replace(" ", "-"),
+            "firstName": first,
+            "lastName": last,
+            "headline": f"{title} at {company}",
+            "location": {"countryCode": "US"},
+            "currentPosition": [position] if company else [],
+        }
+    }

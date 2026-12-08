@@ -68,7 +68,35 @@ def _item(r: RadarItem) -> RadarItemOut:
         source=d.get("source", "LinkedIn"),
         snippet=d.get("snippet", ""),
         on_bench=bool(d.get("on_bench")),
+        contact=_contact(d.get("contact")),
+        post_url=d.get("post_url") or "",
     )
+
+
+def _contact(contact: object) -> str:
+    if not isinstance(contact, dict):
+        return ""
+    return " · ".join(x for x in (str(contact.get("name") or ""), str(contact.get("title") or "")) if x)[:300]
+
+
+def _posts(session: Session, stored: list[object]) -> list[HiringPost]:
+    """The kept hiring posts, each with what became of it: a role in the inbox reads as added or dismissed once it
+    is."""
+    posts = [p for p in stored if isinstance(p, dict)]
+    ids = [p["item_id"] for p in posts if p.get("outcome") == "inbox" and p.get("item_id")]
+    items = {
+        r.id: (r.state, r.company_id)
+        for r in session.execute(
+            select(RadarItem.id, RadarItem.state, RadarItem.company_id).where(RadarItem.id.in_(ids))
+        )
+    }
+    out = []
+    for post in posts:
+        state, company_id = items.get(post.get("item_id") or "", ("", None))
+        followed = state in ("added", "dismissed")
+        shown = {**post, "outcome": state, "company_id": company_id or post.get("company_id")} if followed else post
+        out.append(HiringPost.model_validate(shown))
+    return out
 
 
 @router.get("")
@@ -80,7 +108,7 @@ def state(session: DbSession, settings: AppSettings) -> RadarOut:
         .order_by(RadarItem.posted.desc().nulls_last(), RadarItem.fit.desc(), RadarItem.id)
         .limit(INBOX_LIMIT)
     ).all()
-    posts = [HiringPost.model_validate(p) for p in radar.get_setting(session, "radar_posts", []) if isinstance(p, dict)]
+    posts = _posts(session, radar.get_setting(session, "radar_posts", []))
     status_now = dict(radar.get_setting(session, "radar_status", {}))
     status_now["running"] = radar.is_running(session, status_now)
     status_now["schedule_on"] = settings.radar_schedule  # off means only the Refresh button (or a person) runs it

@@ -1,18 +1,22 @@
 """The paid searches, through treg (treg.to), each with a dollar cap:
 
 - LinkedIn's public job search, then each likely role's full posting (HarvestAPI, paid per page and per posting),
-- company job boards found through Google (Serper), then read from the board itself (free) for the real details,
+- company job boards found through Google (Serper), then read from the board itself (free) for the real details; job
+  sites with no board reader here (Rippling, Workday, Dover, Wellfound, YC's Work at a Startup, BambooHR) are read
+  from the search results themselves, by Claude,
 - LinkedIn posts where someone says they're hiring a GTM engineer (the poster is often the hiring manager).
 """
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
+from app.magnet.linkedin import PROFILES
 from app.radar import boards
-from app.radar.fit import AGENCY, CANADA, RadarConfig, fits, flags_for, is_overseas, salary_in, title_score
+from app.radar.fit import AGENCY, CANADA, RadarConfig, fits, flags_for, judge, salary_in, title_score, web_url
 from app.treg import Caller, TregError
 
 LINKEDIN_JOBS = "harvestapi.linkedin.search.jobs"  # 25 jobs a page
@@ -21,9 +25,12 @@ JOB_DETAILS = "harvestapi.linkedin.job.get"  # one posting, with its description
 GOOGLE_SEARCH = "serper.web.search"  # 10 results a page
 POST_SEARCH = "harvestapi.linkedin.post.search"  # 50 posts a page
 # treg's list prices, the most one call can cost: each call is sent with its price as its ceiling.
-CALL_USD = {LINKEDIN_JOBS: 0.001, JOB_DETAILS: 0.001, GOOGLE_SEARCH: 0.001, POST_SEARCH: 0.004}
-ATS_CAP_USD = 0.05
-POSTS_CAP_USD = 0.05
+CALL_USD = {LINKEDIN_JOBS: 0.001, JOB_DETAILS: 0.001, GOOGLE_SEARCH: 0.001, POST_SEARCH: 0.004, PROFILES: 0.004}
+ATS_CAP_USD = 0.08
+POSTS_CAP_USD = 0.10
+POSTS_PAGE = 50
+POST_PAGES = 3  # a query's later pages are read only while each page comes back full
+HITS_BATCH = 20
 SNIPPET = 700
 POST_TEXT = 1500
 DAY_S = 86400
@@ -35,12 +42,23 @@ ATS_SITES = [
     "boards.greenhouse.io",
     "jobs.lever.co",
     "apply.workable.com",
+    "jobs.smartrecruiters.com",
 ]
+# Job sites with no board reader here: Claude reads their search results instead (company, title, place, pay).
+OTHER_SITES = {
+    "ats.rippling.com": "Rippling",
+    "myworkdayjobs.com": "Workday",
+    "app.dover.com": "Dover",
+    "wellfound.com": "Wellfound",
+    "workatastartup.com": "YC Work at a Startup",
+    "bamboohr.com": "BambooHR",
+}
 ATS_LINK = [
     ("ashby", r"jobs\.ashbyhq\.com/([^/?#]+)/([0-9a-f-]{36})"),
     ("greenhouse", r"greenhouse\.io/([^/?#]+)/jobs/(\d+)"),
     ("lever", r"jobs\.lever\.co/([^/?#]+)/([0-9a-f-]{36})"),
     ("workable", r"apply\.workable\.com/([^/?#]+)/j/([0-9A-Za-z]+)"),
+    ("smartrecruiters", r"jobs\.smartrecruiters\.com/([^/?#]+)/(\d+)"),
 ]
 POST_QUERIES = [
     '"GTM hiring"',
@@ -49,6 +67,9 @@ POST_QUERIES = [
     '"founding GTM engineer"',
     '"looking for a GTM engineer"',
     'hiring "GTM engineering"',
+    '"hiring a GTM engineer"',
+    '"first GTM engineer"',
+    '"GTM engineer" "join our team"',
 ]
 HIRING = re.compile(
     r"we(?:'|’)?re hiring|we are hiring|is hiring|now hiring|i(?:'|’)?m hiring|am hiring"
@@ -69,6 +90,12 @@ ANNOUNCE = re.compile(
     re.IGNORECASE,
 )
 RECRUITER = re.compile(r"recruit|talent|staffing|headhunt|sourcer|job board|jobs in|remote work", re.IGNORECASE)
+
+
+class HitReader(Protocol):
+    """Reads job-site search results (`url`, `title`, `snippet`): Claude, in `app.radar.posts`."""
+
+    def read_hits(self, hits: list[dict[str, str]]) -> dict[int, dict[str, Any]]: ...
 
 
 @dataclass
@@ -294,26 +321,41 @@ def search_linkedin(treg: Caller, cfg: RadarConfig, since_seconds: int, now: dat
 # ----------------------------------------------------------------------------- company job boards through Google
 
 
-def ats_queries(cfg: RadarConfig) -> list[str]:
-    return [f'site:{site} "{k.strip()}"' for site in ATS_SITES for k in cfg.keywords[:3] if k.strip()]
+def ats_queries(cfg: RadarConfig, others: bool = False) -> list[str]:
+    """A Google search per board site and title. With `others`, first one search per job site Claude reads, for all
+    the titles at once."""
+    titles = [k.strip() for k in cfg.keywords if k.strip()]
+    any_title = " OR ".join(f'"{t}"' for t in titles)
+    first = [f"site:{site} ({any_title})" for site in OTHER_SITES] if others and titles else []
+    return first + [f'site:{site} "{t}"' for site in ATS_SITES for t in titles]
 
 
-def search_ats(treg: Caller, web: boards.Http, cfg: RadarConfig, days: int, today: date) -> Found:
-    """Roles posted straight to company job boards: these often never reach LinkedIn, so fewer people apply."""
-    spend = Spend(treg, ATS_CAP_USD)
-    recent = "qdr:d" if days <= 1 else f"qdr:d{days}"
+def _google(spend: Spend, queries: list[str], recent: str) -> tuple[list[str], dict[str, dict[str, str]], str]:
+    """The links the searches found: board links, then results from the job sites Claude reads (by link), and why
+    the searching stopped early, if it did."""
     hits: list[str] = []
-    error = ""
-    for query in ats_queries(cfg):
+    others: dict[str, dict[str, str]] = {}
+    for query in queries:
         if not spend.affords(GOOGLE_SEARCH):
             break
         try:
             body = spend.call(GOOGLE_SEARCH, body={"q": query, "tbs": recent, "gl": "us", "hl": "en"})
-        except TregError as e:  # the boards already found are still read
-            error = str(e)
-            break
+        except TregError as e:  # what was found before it is still read
+            return hits, others, str(e)
         organic = body.get("organic") if isinstance(body, dict) else None
-        hits += [str(hit.get("link") or "") for hit in organic or [] if isinstance(hit, dict)]
+        for hit in organic or []:
+            link = web_url(str(hit.get("link") or "")) if isinstance(hit, dict) else ""
+            site = next((label for host, label in OTHER_SITES.items() if host in link.lower()), "")
+            if site:
+                title, snippet = str(hit.get("title") or ""), str(hit.get("snippet") or "")
+                others.setdefault(link, {"url": link, "title": title, "snippet": snippet, "site": site})
+            elif link:
+                hits.append(link)
+    return hits, others, ""
+
+
+def _board_jobs(web: boards.Http, hits: list[str]) -> tuple[int, list[dict[str, Any]]]:
+    """The postings the board links point at, read from the boards themselves, and how many boards that was."""
     wanted: dict[tuple[str, str], set[str]] = {}
     for url in hits:
         for ats, rx in ATS_LINK:
@@ -355,17 +397,76 @@ def search_ats(treg: Caller, web: boards.Http, cfg: RadarConfig, days: int, toda
                     "snippet": re.sub(r"\s+", " ", text)[:SNIPPET],
                 }
             )
+    return len(wanted), found
+
+
+def search_ats(
+    treg: Caller, web: boards.Http, cfg: RadarConfig, days: int, today: date, reader: HitReader | None = None
+) -> Found:
+    """Roles posted straight to company job boards: these often never reach LinkedIn, so fewer people apply."""
+    spend = Spend(treg, ATS_CAP_USD)
+    recent = "qdr:d" if days <= 1 else f"qdr:d{days}"
+    hits, others, error = _google(spend, ats_queries(cfg, reader is not None), recent)
+    boards_read, found = _board_jobs(web, hits)
+    if reader and others:
+        read, why = jobs_from_hits(reader, list(others.values()))
+        found += read
+        error = " ".join(x for x in (error, why) if x)
     oldest = (today - timedelta(days=cfg.recent_days)).isoformat()
     kept = [
-        j
-        for j in found
-        if j["fit"] >= cfg.min_fit
-        and not is_overseas(j)
-        and (not j["posted"] or j["posted"] >= oldest)
-        and fits(j, cfg)[0]
+        j for j in found if j["fit"] >= cfg.min_fit and (not j["posted"] or j["posted"] >= oldest) and judge(j, cfg)[0]
     ]
-    meta = {"boards": len(wanted), "read": len(found), "kept": len(kept), "charged_usd": round(spend.spent, 3)}
+    meta = {
+        "boards": boards_read,
+        "sites": len(others),
+        "read": len(found),
+        "kept": len(kept),
+        "charged_usd": round(spend.spent, 3),
+    }
     return Found(kept, meta, error)
+
+
+def jobs_from_hits(reader: HitReader, hits: list[dict[str, str]]) -> tuple[list[dict[str, Any]], str]:
+    """The job postings among search results from job sites Claude reads, and why it stopped early, if it did."""
+    jobs: list[dict[str, Any]] = []
+    for start in range(0, len(hits), HITS_BATCH):
+        batch = hits[start : start + HITS_BATCH]
+        try:
+            verdicts = reader.read_hits(batch)
+        except RuntimeError as e:  # the batches read before it are kept
+            return jobs, str(e)
+        for n, hit in enumerate(batch):
+            v = verdicts.get(n) or {}
+            title = " ".join(str(v.get("title") or "").split())[:300]
+            company = " ".join(str(v.get("company") or "").split())[:200]
+            if not (v.get("posting") and title and company):
+                continue
+            location = " ".join(str(v.get("location") or "").split())[:200]
+            snippet = hit.get("snippet") or ""
+            jobs.append(
+                {
+                    "id": f"web-{hashlib.sha256(hit['url'].encode()).hexdigest()[:24]}",
+                    "job_id": "",
+                    "title": title,
+                    "company": company,
+                    "company_linkedin": "",
+                    "website": "",
+                    "employees": "",
+                    "industry": "",
+                    "location": location,
+                    "posted": "",
+                    "applicants": "",
+                    "salary": " ".join(str(v.get("pay") or "").split())[:200] or salary_in(snippet),
+                    "seniority": "",
+                    "url": hit["url"],
+                    "apply_url": hit["url"],
+                    "fit": title_score(title),
+                    "flags": flags_for(location, snippet),
+                    "source": f"{hit.get('site') or 'job site'} (Google)",
+                    "snippet": snippet[:SNIPPET],
+                }
+            )
+    return jobs, ""
 
 
 # ----------------------------------------------------------------------------- "we're hiring" posts
@@ -392,24 +493,31 @@ def hiring_post(post: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def search_posts(treg: Caller, window: str) -> Found:
+    """Each query's posts in the window, newest first, a page at a time while pages come back full (up to
+    `POST_PAGES`), as far as the cap goes."""
     spend = Spend(treg, POSTS_CAP_USD)
     kept: dict[str, dict[str, Any]] = {}
     scanned = 0
     error = ""
     for query in POST_QUERIES:
-        if not spend.affords(POST_SEARCH):
+        for page in range(1, POST_PAGES + 1):
+            if not spend.affords(POST_SEARCH):
+                break
+            try:
+                body = spend.call(
+                    POST_SEARCH, query={"search": query, "postedLimit": window, "sortBy": "date", "page": str(page)}
+                )
+            except TregError as e:  # the posts already read are kept
+                error = str(e)
+                break
+            posts = _elements(body)
+            scanned += len(posts)
+            for post in posts:
+                if (h := hiring_post(post)) and h["id"]:
+                    kept.setdefault(h["id"], h)
+            if len(posts) < POSTS_PAGE:
+                break
+        if error:
             break
-        try:
-            body = spend.call(
-                POST_SEARCH, query={"search": query, "postedLimit": window, "sortBy": "date", "page": "1"}
-            )
-        except TregError as e:  # the posts already read are kept
-            error = str(e)
-            break
-        posts = _elements(body)
-        scanned += len(posts)
-        for post in posts:
-            if (h := hiring_post(post)) and h["id"]:
-                kept.setdefault(h["id"], h)
     meta = {"scanned": scanned, "kept": len(kept), "window": window, "charged_usd": round(spend.spent, 3)}
     return Found(list(kept.values()), meta, error)

@@ -167,6 +167,72 @@ def test_a_role_matches_a_tracked_company_without_reading_them_all(db: Session) 
     assert radar.company_with_domain(db, "site.example") is by_site
 
 
+def test_a_linkedin_page_is_matched_whole_however_many_pages_start_the_same(db: Session) -> None:
+    for n in ("one", "two", "three", "four", "five", "six"):
+        f.company(db, name=f"Acme {n}", linkedin=f"https://www.linkedin.com/company/acme-{n}/")
+    acme = f.company(db, name="Acme Holdings", linkedin="https://www.linkedin.com/company/ACME/")
+    job = {"company": "Acme Robotics Inc.", "company_linkedin": "https://www.linkedin.com/company/acme"}
+    assert radar.find_company(db, job) is acme
+    assert radar.find_company(db, {"company_linkedin": "https://linkedin.com/company/acme_x"}) is None
+    assert radar.Index(db).match(job) is acme
+
+
+@pytest.mark.parametrize(
+    ("saved", "asked"),
+    [
+        (
+            "https://www.linkedin.com/company/soci%C3%A9t%C3%A9-exemple/",
+            "https://www.linkedin.com/company/société-exemple",
+        ),
+        (
+            "https://www.linkedin.com/company/société-exemple/",
+            "https://www.linkedin.com/company/soci%C3%A9t%C3%A9-exemple",
+        ),
+    ],
+)
+def test_a_linkedin_page_saved_as_a_browser_copies_it_is_the_same_page(db: Session, saved: str, asked: str) -> None:
+    page = f.company(db, name="Exemple Holding", linkedin=saved)
+    job = {"company": "Another Name Ltd", "company_linkedin": asked}
+    assert radar.find_company(db, job) is page
+    assert radar.Index(db).match(job) is page
+
+
+def two_cities(db: Session, web: FakeWeb, link: str) -> Move:
+    """A new company with the same role open in two cities on its board, and an Apply move linking to `link`."""
+    web.json_by_url.update(
+        ashby(
+            "delta",
+            ashby_job("GTM Engineer", "nyc", "New York, NY", "2026-10-26", descriptionPlain="We are delta.example"),
+            ashby_job("GTM Engineer", "yyz", "Toronto, ON", "2026-10-20"),
+        )
+    )
+    c = f.company(db, name="Delta Example", domain="delta.example")
+    return f.move(db, c, type=MoveType.APPLY, due=TODAY, url=link, notes="Apply today.")
+
+
+@pytest.mark.parametrize(
+    ("link", "after"),
+    [
+        ("https://jobs.ashbyhq.com/acme/yyz/application", "https://jobs.ashbyhq.com/acme/yyz"),
+        ("https://www.linkedin.com/posts/pat_hiring-123", "https://www.linkedin.com/posts/pat_hiring-123"),
+    ],
+)
+def test_the_board_search_never_swaps_the_apply_link_for_a_guess(
+    db: Session, connection: Connection, web: FakeWeb, link: str, after: str
+) -> None:
+    """New York is listed first. A move linking to the Toronto posting keeps it; a move whose link names neither keeps
+    its own link."""
+    move = two_cities(db, web, link)
+    factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+    radar.find_board_for(factory, web, move.company_id or "", "GTM Engineer", move.id, TODAY)
+    db.refresh(move)
+    assert "nyc" not in (move.url or "")
+    assert move.url == after
+    company = db.get(Company, move.company_id)
+    assert company is not None
+    assert [p["location"] for p in company.research["jobs"]["postings"]] == ["New York, NY", "Toronto, ON"]
+
+
 def test_a_link_in_bio_site_never_names_a_company(db: Session) -> None:
     """A company page whose "website" is a link-in-bio page (linktr.ee) shares that host with many companies."""
     f.company(db, name="Bio Co", domain="linktr.ee", website="https://linktr.ee/bioco")
@@ -180,3 +246,47 @@ def test_a_role_added_from_a_link_in_bio_site_gets_no_domain(radar_client: TestC
     company = db.get(Company, radar_client.post("/api/radar/items/li-1/add").json()["company_id"])
     assert company is not None
     assert company.domain is None
+
+
+def test_hiring_posts_show_what_became_of_them(radar_client: TestClient, db: Session) -> None:
+    acme = f.company(db, name="Acme")
+    contact = {"name": "Nia Example", "title": "Head of Growth", "linkedin": "https://www.linkedin.com/in/nia"}
+    item(db, "post-1", source="hiring post", contact=contact, post_url="https://www.linkedin.com/posts/nia_1")
+    added = item(db, "post-2", company="Kappa")
+    added.state, added.company_id = "added", acme.id
+    base = {"url": "u", "posted": "", "author_url": "", "headline": "", "recruiter": False, "text": "We're hiring"}
+    db.add(
+        Setting(
+            key="radar_posts",
+            value=[
+                {**base, "id": "1", "author": "Nia", "outcome": "inbox", "item_id": "post-1", "company": "Delta"},
+                {
+                    **base,
+                    "id": "2",
+                    "author": "Kai",
+                    "outcome": "inbox",
+                    "item_id": "post-2",
+                    "read": {"opening": True},
+                },
+                {**base, "id": "3", "author": "Lou", "outcome": "tracked", "company_id": acme.id, "title": "GTM Eng"},
+                {**base, "id": "4", "author": "Max", "outcome": "skipped", "why": "not an open role: advice post"},
+                {**base, "id": "5", "author": "Ned", "tries": 1},
+            ],
+        )
+    )
+    db.flush()
+    body = radar_client.get("/api/radar").json()
+    shown = {p["id"]: (p["outcome"], p["company_id"], p["why"]) for p in body["posts"]}
+    assert shown == {
+        "1": ("inbox", None, ""),
+        "2": ("added", acme.id, ""),  # added from the inbox since: it says so, with the company
+        "3": ("tracked", acme.id, ""),
+        "4": ("skipped", None, "not an open role: advice post"),
+        "5": ("", None, ""),  # not checked yet
+    }
+    first = next(i for i in body["items"] if i["id"] == "post-1")
+    assert (first["source"], first["contact"], first["post_url"]) == (
+        "hiring post",
+        "Nia Example · Head of Growth",
+        "https://www.linkedin.com/posts/nia_1",
+    )
