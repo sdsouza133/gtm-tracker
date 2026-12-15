@@ -78,6 +78,10 @@ CORE = re.compile(
     r"|\b(engineer|engineering)\s*[(\[]\s*(gtm|go[- ]to[- ]market)\b",  # "Senior AI Engineer (GTM)"
     re.IGNORECASE,
 )
+# what a hiring manager can't waive for someone working from Canada
+US_PERSON = re.compile(
+    r"\b(u\.?s\.?|united states) citizen(ship)?\b|security clearance|green card|\bitar\b", re.IGNORECASE
+)
 NOT_CORE = re.compile(r"\b(analyst|administrator|admin|specialist|coordinator|intern)\b", re.IGNORECASE)
 COUNTRY_WIDE = re.compile(r"^\s*(united states|usa?|u\.s\.a?\.?|north america|americas|anywhere)\s*$", re.IGNORECASE)
 ONSITE = re.compile(r"\b(on-?sites?|in[- ]office|in person|hybrid|relocat\w*)\b", re.IGNORECASE)
@@ -90,6 +94,7 @@ FULLY_REMOTE = re.compile(r"\b(fully remote|remote[- ]first|100% remote)\b", re.
 HOURLY = re.compile(r"/\s*(hr|hour)|per hour|hourly", re.IGNORECASE)
 USD_NAMED = re.compile(r"\bUSD\b|US\s?\$", re.IGNORECASE)
 THOUSAND = 1000
+DM_ONLY = "dm_only"  # a role you can't do from Toronto: DM the hiring manager about working remotely, don't apply
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,10 @@ class RadarConfig:
     post_search: bool = True  # also search LinkedIn posts where people say they're hiring
     core_only: bool = True  # only GTM engineering roles, not RevOps, admin or analyst
     toronto_ok: bool = True  # only roles workable from Toronto: remote in the US or North America, or in Canada
+    # with toronto_ok: a US GTM engineering role that's on-site, hybrid or asks for US work authorization stays in,
+    # flagged `dm_only`: no Apply move, a LinkedIn DM to the hiring manager asking if they'd take someone remote from
+    # Canada instead. A role needing US citizenship, a green card or a security clearance is still left out.
+    us_onsite_dm: bool = True
     min_usd: int = 100_000  # the top of a listed USD range must reach this
     min_cad: int = 137_000  # the same for a CAD range
     auto_add: bool = True  # a pass puts the strongest new roles straight on the board, with people to write to
@@ -228,16 +237,25 @@ def pay_ok(salary: str, cfg: RadarConfig, canadian: bool = False) -> bool:
 
 
 def fits(job: dict[str, Any], cfg: RadarConfig) -> tuple[bool, str]:
-    """(fits, why not): the role, the place and the pay. Works for a board posting or a LinkedIn job."""
+    """(fits, why not): the role, the place and the pay. Works for a board posting or a LinkedIn job. A US GTM
+    engineering role you can't do from Toronto fits only as `dm_only` (with `us_onsite_dm`): the job is flagged so
+    it gets a DM to the hiring manager instead of an Apply move."""
+    flags = [f for f in job.get("flags") or [] if f != DM_ONLY]
     if cfg.core_only and not core_role(job.get("title", "")):
         return False, "not a GTM engineering role"
     location = job.get("location") or ""
+    text = job.get("snippet") or job.get("text") or ""
+    dm = False
     if cfg.toronto_ok:
-        us_only = "us_only" in (job.get("flags") or []) and not CANADA.search(location)
-        if us_only or not workable_from_toronto(location, job.get("snippet") or job.get("text") or ""):
-            return False, "on-site in the US, or US-only"
+        us_only = "us_only" in flags and not CANADA.search(location)
+        if us_only or not workable_from_toronto(location, text):
+            if not (cfg.us_onsite_dm and core_role(job.get("title", "")) and not US_PERSON.search(text)):
+                return False, "on-site in the US, or US-only"
+            dm = True
     if not pay_ok(job.get("salary") or "", cfg, bool(CANADA.search(location))):
         return False, "pay under the floor"
+    if dm or DM_ONLY in (job.get("flags") or []):
+        job["flags"] = [*flags, DM_ONLY] if dm else flags
     return True, ""
 
 

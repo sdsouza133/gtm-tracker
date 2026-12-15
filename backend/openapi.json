@@ -1661,19 +1661,51 @@
      "radar"
     ],
     "summary": "Run Now",
-    "description": "Check now, in the background. The status shows progress; a second press while it runs is refused.",
+    "description": "Check now, in the background. The status shows progress; a second press while it runs is refused. `days`\nsearches LinkedIn and the hiring posts that far back this once, e.g. after changing what the radar keeps.",
     "operationId": "run_now_api_radar_run_post",
+    "parameters": [
+     {
+      "name": "days",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "integer",
+         "maximum": 7,
+         "minimum": 1
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "Search this many days back, this once",
+       "title": "Days"
+      },
+      "description": "Search this many days back, this once"
+     }
+    ],
     "responses": {
      "202": {
       "description": "Successful Response",
       "content": {
        "application/json": {
         "schema": {
+         "type": "object",
          "additionalProperties": {
           "type": "string"
          },
-         "type": "object",
          "title": "Response Run Now Api Radar Run Post"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
         }
        }
       }
@@ -7269,6 +7301,10 @@
       "type": "boolean",
       "title": "Toronto Ok"
      },
+     "us_onsite_dm": {
+      "type": "boolean",
+      "title": "Us Onsite Dm"
+     },
      "min_usd": {
       "type": "integer",
       "title": "Min Usd"
@@ -7316,6 +7352,7 @@
      "post_search",
      "core_only",
      "toronto_ok",
+     "us_onsite_dm",
      "min_usd",
      "min_cad",
      "auto_add",
@@ -7484,6 +7521,17 @@
        }
       ],
       "title": "Toronto Ok"
+     },
+     "us_onsite_dm": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Us Onsite Dm"
      },
      "min_usd": {
       "anyOf": [

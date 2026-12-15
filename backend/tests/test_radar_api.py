@@ -130,7 +130,8 @@ def test_dismiss_and_run(radar_client: TestClient, db: Session) -> None:
     assert r.json()["state"] == "dismissed"
     assert radar_client.get("/api/radar").json()["items"] == []
     assert radar_client.post("/api/radar/items/nope/dismiss").status_code == 404
-    assert radar_client.post("/api/radar/run").status_code == 202
+    assert radar_client.post("/api/radar/run?days=8").status_code == 422  # a week back at most
+    assert radar_client.post("/api/radar/run?days=7").status_code == 202
     status = db.get(Setting, "radar_status")
     assert status is not None
     assert status.value["trigger"] == "manual"

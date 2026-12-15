@@ -383,6 +383,7 @@ def test_hiring_posts_are_let_go_after_two_weeks_even_with_the_post_search_off(
 def test_posts_that_are_not_openings_at_the_posters_company_are_skipped_with_why(
     db: Session, factory: sessionmaker[Session]
 ) -> None:
+    db.add(Setting(key="radar_config", value={"us_onsite_dm": False}))  # on-site US roles are skipped, not DMs
     db.commit()
     authors = ["Ada Advice", "Rex Recruiter", "Zed Elsewhere", "Tess Onsite", "Ivy Nowhere"]
     posts = [linkedin_post(str(703 + n), name) for n, name in enumerate(authors)]
@@ -422,6 +423,35 @@ def test_posts_that_are_not_openings_at_the_posters_company_are_skipped_with_why
     assert iota is not None
     assert (iota.state, iota.data["flags"]) == ("new", ["no_location"])  # waits for you: where is it?
     assert db.scalars(select(Company)).all() == []
+
+
+def test_an_on_site_us_role_in_a_post_is_a_dm_to_the_poster_not_an_application(
+    db: Session, factory: sessionmaker[Session]
+) -> None:
+    db.commit()
+    post = linkedin_post("708", "Tess Onsite")
+    treg = FakeTreg(
+        {POST_SEARCH: {"elements": [post]}, PROFILES: profiles({"tess-onsite": profile("Tess Onsite", "Theta")})}
+    )
+    run(factory, treg, FakeReader({"708": verdict(company="Theta", location="New York, NY (On-site)")}))
+
+    theta = db.scalars(select(Company).where(Company.name == "Theta")).one()
+    moves = db.scalars(select(Move).where(Move.company_id == theta.id)).all()
+    assert [m.type for m in moves if m.type in (MoveType.APPLY, MoveType.EMAIL)] == []  # no need to apply
+    dm = next(m for m in moves if m.type is MoveType.LINKEDIN_DM)
+    assert dm.title == "DM the hiring manager about GTM Engineer at Theta: ask if they'd take you remote from Canada"
+    assert "Listed as: New York, NY (On-site)." in dm.notes
+    assert "working remotely from Canada" in dm.notes
+    assert dm.url == post["linkedinUrl"]
+    assert dm.status is MoveStatus.DONE  # Tess posted it, so she's the one to DM: she gets a reach-out
+    reach = next(m for m in moves if m.type is MoveType.REACH)
+    note = "DM only: GTM Engineer, listed as New York, NY (On-site). Don't apply; ask if they'd take you"
+    assert reach.notes.startswith(note)
+    assert theta.notes.startswith(note)
+    item = db.get(RadarItem, "post-708")
+    assert item is not None
+    assert (item.state, item.data["flags"]) == ("added", ["dm_only"])
+    assert posts_by_id(db)["708"]["outcome"] == "inbox"
 
 
 def test_a_company_page_post_is_the_company_itself(db: Session, factory: sessionmaker[Session]) -> None:

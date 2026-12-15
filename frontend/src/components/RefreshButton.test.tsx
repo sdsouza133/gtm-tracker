@@ -19,6 +19,7 @@ const config: RadarState["config"] = {
   post_search: true,
   core_only: true,
   toronto_ok: true,
+  us_onsite_dm: true,
   min_usd: 100000,
   min_cad: 137000,
   auto_add: true,

@@ -95,9 +95,13 @@ def test_linkedin_search_params() -> None:
         "location": "United States",
         "postedLimit": "24h",
         "sortBy": "date",
-        "workplaceType": "remote",  # US: remote only
-    }
+    }  # US: on-site roles too, kept to DM the hiring manager
     assert "workplaceType" not in toronto  # Canada: on-site is fine
+    us, toronto = search_params(
+        RadarConfig(keywords=["GTM Engineer"], locations=["US", "Toronto"], us_onsite_dm=False), 86400
+    )
+    assert us["workplaceType"] == "remote"  # without the DMs, US roles are remote only
+    assert "workplaceType" not in toronto
     assert search_params(cfg, 3 * 86400)[0]["postedLimit"] == "week"  # longer than a day: a week, then trimmed
 
 
@@ -295,7 +299,9 @@ def test_job_sites_without_a_board_reader_are_read_by_claude() -> None:
     assert queries[: len(OTHER_SITES)] == [f'site:{site} ("GTM Engineer" OR "GTM Automation")' for site in OTHER_SITES]
     assert len(queries) == len(OTHER_SITES) + 2 * len(ATS_SITES)
     jobs = {j["company"]: j for j in found.jobs}
-    assert set(jobs) == {"Kappa", "Lambda"}  # not the list of jobs, not the one on-site in the US
+    assert set(jobs) == {"Kappa", "Lambda", "Orbit"}  # not the list of jobs
+    assert "dm_only" in jobs["Orbit"]["flags"]  # on-site in the US: a DM to the hiring manager, not an application
+    assert "dm_only" not in jobs["Kappa"]["flags"]
     kappa = jobs["Kappa"]
     assert (kappa["source"], kappa["url"], kappa["salary"]) == ("Wellfound (Google)", WELLFOUND, "$150k – $180k")
     assert kappa["id"].startswith("web-")

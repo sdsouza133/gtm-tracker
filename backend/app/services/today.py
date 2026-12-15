@@ -54,6 +54,8 @@ SURE_RANK = {Sureness.CONFIRMED: 0, Sureness.LIKELY: 1, Sureness.GUESS: 2, None:
 
 
 def group_of(move: Move) -> Group:
+    if move.type is MoveType.LINKEDIN_DM and move.person_id is None:
+        return Group.REACH_OUT  # "find the hiring manager and DM them": a first message, not a follow-up
     if move.type is MoveType.REACH:
         nxt = str(move.sequence.get("next", ""))
         return Group.REACH_OUT if "email" in nxt or "request" in nxt else Group.FOLLOW_UP

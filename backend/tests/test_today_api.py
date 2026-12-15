@@ -42,6 +42,15 @@ def test_today_groups_the_work_and_hides_paused_companies(signed_in: TestClient,
     assert (card["company"]["name"], card["person"]["sureness"]) == ("Newer Example", "confirmed")
 
 
+def test_a_dm_with_nobody_on_it_yet_is_reaching_out(signed_in: TestClient, db: Session) -> None:
+    c = f.company(db, name="Onsite Example", posted=TODAY)
+    f.move(db, c, type=MoveType.LINKEDIN_DM, due=TODAY, title="DM the hiring manager about GTM Engineer")
+    db.flush()
+    groups = {g["key"]: [m["title"] for m in g["moves"]] for g in signed_in.get("/api/today").json()["groups"]}
+    assert groups["reach_out"] == ["DM the hiring manager about GTM Engineer"]
+    assert "follow_up" not in groups
+
+
 def test_done_today_and_waiting(signed_in: TestClient, db: Session) -> None:
     c = f.company(db)
     _, m = f.person(db, c, day0=TODAY)

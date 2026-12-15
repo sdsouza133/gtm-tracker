@@ -611,6 +611,7 @@ class RadarConfigPatch(BaseModel):
     post_search: bool | None = None
     core_only: bool | None = None
     toronto_ok: bool | None = None
+    us_onsite_dm: bool | None = None
     min_usd: int | None = Field(default=None, ge=0, le=1_000_000)
     min_cad: int | None = Field(default=None, ge=0, le=1_000_000)
     auto_add: bool | None = None
@@ -634,6 +635,7 @@ class RadarConfigOut(BaseModel):
     post_search: bool
     core_only: bool
     toronto_ok: bool
+    us_onsite_dm: bool
     min_usd: int
     min_cad: int
     auto_add: bool

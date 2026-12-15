@@ -17,7 +17,7 @@ const delta: RadarItem = {
   company_id: null,
   location: "Remote",
   salary: "$150K",
-  flags: ["remote", "us_only"],
+  flags: ["remote", "us_only", "dm_only"],
   source: "LinkedIn",
   snippet: "Build our GTM systems",
   on_bench: false,
@@ -52,6 +52,7 @@ const state: RadarState = {
     post_search: true,
     core_only: true,
     toronto_ok: true,
+    us_onsite_dm: true,
     min_usd: 100000,
     min_cad: 137000,
     auto_add: true,
@@ -74,6 +75,7 @@ describe("Radar", () => {
       await screen.findByText(/3 new at your companies · 1 new in the inbox · 40 job boards checked/),
     ).toBeInTheDocument();
     expect(screen.getByText("US work authorization")).toBeInTheDocument();
+    expect(screen.getByText("DM only: on-site")).toBeInTheDocument();
     expect(screen.getByText("Pat Example")).toBeInTheDocument();
     expect(screen.getByText(/need a treg token/)).toBeInTheDocument();
     expect(screen.getByText("Not checked yet")).toBeInTheDocument();

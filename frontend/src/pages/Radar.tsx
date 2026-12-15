@@ -110,6 +110,7 @@ function InboxRow({ item }: { item: RadarItem }) {
           {item.flags.includes("canada") && <Chip tone="warm">Canada</Chip>}
           {item.flags.includes("remote") && <Chip tone="good">Remote</Chip>}
           {item.flags.includes("us_only") && <Chip tone="bad">US work authorization</Chip>}
+          {item.flags.includes("dm_only") && <Chip tone="warm">DM only: on-site</Chip>}
           {item.flags.includes("no_location") && <Chip tone="warm">Location not stated</Chip>}
           {item.on_bench && <Chip>On your bench</Chip>}
           {item.location && <span>{item.location}</span>}
@@ -222,6 +223,7 @@ function Settings({ data }: { data: RadarState }) {
   const [flags, setFlags] = useState({
     core_only: c.core_only,
     toronto_ok: c.toronto_ok,
+    us_onsite_dm: c.us_onsite_dm,
     ats_search: c.ats_search,
     post_search: c.post_search,
   });
@@ -247,6 +249,7 @@ function Settings({ data }: { data: RadarState }) {
   const toggles: [keyof typeof flags, string][] = [
     ["core_only", "Only GTM engineering roles"],
     ["toronto_ok", "Only roles I can do from Toronto"],
+    ["us_onsite_dm", "Keep on-site US roles to DM the hiring manager (no Apply)"],
     ["ats_search", "Search company job boards through Google"],
     ["post_search", "Search LinkedIn hiring posts"],
   ];
