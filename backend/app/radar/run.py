@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 
-from sqlalchemy import Connection, Engine, func, or_, select, text
+from sqlalchemy import Connection, Engine, and_, func, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
@@ -53,6 +53,7 @@ from app.models import (
 from app.radar import boards, people, sources
 from app.radar import posts as hiring
 from app.radar.fit import (
+    DM_ONLY,
     RadarConfig,
     company_domain,
     domain_of,
@@ -94,6 +95,13 @@ APPLY_WHY_POST = (
     "them and say you've applied.{link}"
 )
 NO_LOCATION_WARN = " The post doesn't say where the role is: check it's open to you in Toronto before applying."
+DM_TITLE = "DM the hiring manager about {title} at {company}: ask if they'd take you remote from Canada"
+DM_NOTE = "DM only: {title}{where}. Don't apply; ask if they'd take you working remotely from Canada."
+DM_WHY = (
+    "{found}{where} It's on-site or hybrid in the US, or asks for US work authorization, so don't apply. Find the "
+    "hiring manager (the people added here, or whoever posted it) and DM them on LinkedIn: ask if they'd take "
+    "someone working remotely from Canada.{poster}"
+)
 POST_TRIES = 2  # a poster's profile that treg fails to read this many times is given up on
 POST_BOARD_WORKERS = 4
 PostRole = tuple[dict[str, Any], dict[str, Any]]  # a hiring post, and the role it's about
@@ -273,6 +281,55 @@ def matching_apply(session: Session, c: Company, title: str, url: str) -> Move |
         return hit
     recent = session.scalars(applies.order_by(Move.due.desc()).limit(APPLY_SCAN))
     return next((m for m in recent if norm(m.title.removeprefix("Apply: ")) == t), None)
+
+
+def matching_dm(session: Session, c: Company, title: str, url: str) -> Move | None:
+    """The company's open DM-the-hiring-manager move with nobody on it yet, or a DM move for this role from before
+    (same link, or the role's title in its title)."""
+    t, url = norm(title), web_url(url)
+    dms = select(Move).where(Move.company_id == c.id, Move.type == MoveType.LINKEDIN_DM)
+    open_or_same = or_(and_(Move.status == MoveStatus.OPEN, Move.person_id.is_(None)), Move.url == url)
+    hit = session.scalars(dms.where(open_or_same).limit(1)).first()
+    if hit is not None:
+        return hit
+    recent = session.scalars(dms.order_by(Move.due.desc()).limit(APPLY_SCAN))
+    return next((m for m in recent if t and t in norm(m.title)), None)
+
+
+def dm_move(company: Company, job: dict[str, Any], today: date, found: str) -> Move:
+    """A move to DM the hiring manager about a role you can't do from Toronto, instead of applying."""
+    location = str(job.get("location") or "").strip()
+    return Move(
+        company_id=company.id,
+        type=MoveType.LINKEDIN_DM,
+        title=DM_TITLE.format(title=job.get("title") or "the role", company=company.name)[:500],
+        due=today,
+        notes=DM_WHY.format(found=found, where=f" Listed as: {location}." if location else "", poster=_posted_by(job)),
+        url=web_url(job.get("post_url")) or web_url(job.get("url")) or None,
+    )
+
+
+def mark_dm(session: Session, company: Company, job: dict[str, Any]) -> None:
+    """Say on the company, and on each open reach-out there, that this role is DM-only: whoever you write to there,
+    the ask is whether they'd take you remote from Canada, not an application."""
+    location = str(job.get("location") or "").strip()
+    note = DM_NOTE.format(title=job.get("title") or "a role", where=f", listed as {location}" if location else "")
+    if note not in (company.notes or ""):
+        company.notes = f"{note}\n{company.notes or ''}".strip()
+    session.flush()
+    for move in session.scalars(
+        select(Move).where(Move.company_id == company.id, Move.type == MoveType.REACH, Move.status == MoveStatus.OPEN)
+    ):
+        if note not in (move.notes or ""):
+            move.notes = f"{note} {move.notes or ''}".strip()
+
+
+def dm_if_new(session: Session, c: Company, job: dict[str, Any], today: date, found: str) -> bool:
+    """A DM move for today, unless the company has one open with nobody on it yet or this role had one before."""
+    if matching_dm(session, c, job.get("title") or "", job.get("url") or ""):
+        return False
+    session.add(dm_move(c, job, today, found))
+    return True
 
 
 def apply_if_new(session: Session, c: Company, title: str, url: str, today: date, why: str) -> bool:
@@ -477,7 +534,7 @@ def company_with_domain(session: Session, domain: str) -> Company | None:
 @dataclass
 class Added:
     company: Company
-    apply_move: Move
+    move: Move  # the Apply move, or for a role you can't do from Toronto, the move to DM the hiring manager
     new_company: bool
 
 
@@ -485,9 +542,10 @@ def add_to_board(
     session: Session, item: RadarItem, today: date, *, by: str = "the job radar", one_apply: bool = False
 ) -> Added:
     """Put a radar role into the tracker: the company (if it's new), an Apply move, and a move to find the hiring
-    manager, both for today. With `one_apply` (a refresh's own adds), a company that already has an open Apply move,
-    or one for this role, keeps it instead of getting another; a person adding a role always gets the move they asked
-    for. The caller commits."""
+    manager, both for today. A role you can't do from Toronto (`dm_only`) gets one move instead: DM the hiring
+    manager and ask if they'd take you remote from Canada. With `one_apply` (a refresh's own adds), a company that
+    already has an open move of that kind, or one for this role, keeps it instead of getting another; a person adding
+    a role always gets the move they asked for. The caller commits."""
     j: dict[str, Any] = {**item.data, "company": item.company, "title": item.title, "url": item.url}
     posting = {
         "title": item.title,
@@ -508,10 +566,14 @@ def add_to_board(
         jobs = dict(company.research.get("jobs") or {})
         jobs["postings"] = [posting, *[p for p in jobs.get("postings") or [] if p.get("url") != item.url]]
         company.research = {**company.research, "jobs": jobs}
-        if one_apply and (open_apply := matching_apply(session, company, item.title, item.url)) is not None:
+        dm = DM_ONLY in (j.get("flags") or [])
+        match = matching_dm if dm else matching_apply
+        if one_apply and (open_move := match(session, company, item.title, item.url)) is not None:
             save_contact(session, company, j, today)
-            _mark_added(session, item, company, by)  # one Apply move per company: the open one stands
-            return Added(company, open_apply, False)
+            if dm:
+                mark_dm(session, company, j)
+            _mark_added(session, item, company, by)  # one Apply (or DM) move per company: the open one stands
+            return Added(company, open_move, False)
     else:
         board = j.get("board")
         domain = company_domain(j.get("website") or "") or None
@@ -556,6 +618,13 @@ def add_to_board(
         )
         session.add(company)
         session.flush()
+    if DM_ONLY in (j.get("flags") or []):
+        move = dm_move(company, j, today, f"Found by {by}.")
+        session.add(move)
+        save_contact(session, company, j, today)  # the poster, if any, is the one to DM: the move closes for them
+        mark_dm(session, company, j)
+        _mark_added(session, item, company, by)
+        return Added(company, move, new_company)
     warn = (
         " The post asks for US work authorization or no sponsorship: check you qualify before applying."
         if "us_only" in (j.get("flags") or [])
@@ -639,6 +708,7 @@ class _OnBoard:
     move_id: str
     title: str
     new: bool
+    job: dict[str, Any] | None = None  # a DM-only role: the people found there get its note
 
 
 def _headcount(value: str | None) -> int | None:
@@ -646,12 +716,18 @@ def _headcount(value: str | None) -> int | None:
     return int(digits.group(1).replace(",", "")) if digits else None
 
 
+def _held_back(flags: set[str]) -> bool:
+    """A role a refresh leaves in the inbox for you: one asking for US work authorization (unless it's a DM-only
+    role, where the DM asks about that), or a hiring post that doesn't say where the role is."""
+    return "no_location" in flags or ("us_only" in flags and DM_ONLY not in flags)
+
+
 def auto_add(
     factory: sessionmaker[Session], cfg: RadarConfig, tools: "Tools", today: date, since: str
 ) -> dict[str, Any]:
     """This pass's strongest new inbox roles go straight on the board: the role itself (`auto_add_fit`), not at a
-    benched company, not asking for US work authorization and not a hiring post that doesn't say where the role is,
-    at most `auto_add_max`. Each new company gets up to
+    benched company and not `_held_back`, at most `auto_add_max`. A DM-only role goes on with a DM move, not an Apply
+    move. Each new company gets up to
     `people_per_company` people to write to from LinkedIn (all of them within `people_usd`) and a look for its own job
     board. The rest stay in the inbox."""
     out: dict[str, Any] = {"auto_added": 0, "people_added": 0, "people_usd": 0.0}
@@ -666,9 +742,12 @@ def auto_add(
             )
             if str((item.data or {}).get("found_at") or "") >= since
             and not (item.data or {}).get("on_bench")
-            and not {"us_only", "no_location"} & set((item.data or {}).get("flags") or [])
+            and not _held_back(set((item.data or {}).get("flags") or []))
         ]
-        fresh.sort(key=lambda i: (i.posted or date.min, i.id), reverse=True)
+        # roles you can apply to first, then the DM-only ones, so they can't take the slots and the people budget
+        fresh.sort(
+            key=lambda i: (DM_ONLY not in ((i.data or {}).get("flags") or []), i.posted or date.min, i.id), reverse=True
+        )
         added: list[_OnBoard] = []
         for item in fresh:
             if len(added) >= cfg.auto_add_max:
@@ -681,7 +760,14 @@ def auto_add(
             c = a.company
             added.append(
                 _OnBoard(
-                    c.id, c.name, c.linkedin or "", _headcount(c.employees), a.apply_move.id, item.title, a.new_company
+                    c.id,
+                    c.name,
+                    c.linkedin or "",
+                    _headcount(c.employees),
+                    a.move.id,
+                    item.title,
+                    a.new_company,
+                    j if DM_ONLY in (j.get("flags") or []) else None,
                 )
             )
         session.commit()
@@ -713,6 +799,8 @@ def auto_add(
                     except RuleError:
                         continue
                     out["people_added"] += 1
+                if n.job is not None and (company := session.get(Company, n.company_id)) is not None:
+                    mark_dm(session, company, n.job)
                 session.commit()
         try:
             find_board_for(factory, tools.web, n.company_id, n.title, n.move_id, today)
@@ -736,14 +824,23 @@ def _apply_board_checks(
         for p in check.new:
             summary["tracked_new"] += 1
             ok, why_not = fits(p, cfg)
+            dm = DM_ONLY in (p.get("flags") or [])
             why = APPLY_WHY_BOARD.format(day=today.isoformat())
+            found = f"New posting on their job board, found by the job radar on {today.isoformat()}."
             moved = (
                 ok
                 and c.stage not in (Stage.PARKED, Stage.REJECTED)
-                and apply_if_new(session, c, p["title"], p["url"], today, why)
+                and (
+                    dm_if_new(session, c, p, today, found)
+                    if dm
+                    else apply_if_new(session, c, p["title"], p["url"], today, why)
+                )
             )
             summary["moves_added"] += int(moved)
-            tail = " (Apply move added for today)" if moved else (f" (skipped: {why_not})" if not ok else "")
+            if moved and dm:
+                mark_dm(session, c, p)
+            added = " (DM move added for today: on-site, don't apply)" if dm else " (Apply move added for today)"
+            tail = added if moved else (f" (skipped: {why_not})" if not ok else "")
             record(session, "radar", f"{c.name}: new role on their job board: {p['title']}{tail}", company_id=c.id)
         for p in check.closed:
             summary["closed"] += 1
@@ -811,11 +908,18 @@ def _apply_jobs(
             )
             if "no_location" in (j.get("flags") or []):
                 why += NO_LOCATION_WARN
-            moved = apply_if_new(session, c, j["title"], j["url"], today, why)
+            if DM_ONLY in (j.get("flags") or []):
+                found = f"Posted {when}, found by the job radar" + (" in a LinkedIn hiring post." if post else ".")
+                moved = dm_if_new(session, c, j, today, found)
+            else:
+                moved = apply_if_new(session, c, j["title"], j["url"], today, why)
             if moved:
                 where = "in a LinkedIn hiring post" if post else "on LinkedIn"
-                record(session, "radar", f"{c.name}: new role {where}: {j['title']}", company_id=c.id)
+                dm_note = " (on-site: DM the hiring manager, don't apply)" if DM_ONLY in (j.get("flags") or []) else ""
+                record(session, "radar", f"{c.name}: new role {where}: {j['title']}{dm_note}", company_id=c.id)
             save_contact(session, c, j, today)
+            if DM_ONLY in (j.get("flags") or []):
+                mark_dm(session, c, j)
             placed.append(Placed(j, "moved" if moved else "tracked", c.id))
             continue
         item_id = j["id"][:80]
@@ -1120,11 +1224,14 @@ def pass_lock(factory: sessionmaker[Session]) -> Iterator[bool]:
                 conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
 
 
-def run_once(factory: sessionmaker[Session], settings: Settings, tools: Tools, trigger: str) -> bool:
-    """One full pass. Returns False when another pass holds the lock."""
+def run_once(
+    factory: sessionmaker[Session], settings: Settings, tools: Tools, trigger: str, lookback_days: int | None = None
+) -> bool:
+    """One full pass. Returns False when another pass holds the lock. `lookback_days` searches LinkedIn and the
+    hiring posts that far back this once (a week at most), instead of back to the last good run."""
     with pass_lock(factory) as got:
         if got:
-            _run(factory, settings, tools, trigger)
+            _run(factory, settings, tools, trigger, lookback_days)
     return got
 
 
@@ -1137,7 +1244,17 @@ def _step(factory: sessionmaker[Session], step: str) -> None:
         session.commit()
 
 
-def _run(factory: sessionmaker[Session], settings: Settings, tools: Tools, trigger: str) -> None:
+def _looking_back(status: dict[str, Any], days: int | None) -> dict[str, Any]:
+    """The status the searches read their window from: as it is, or as if the last good run were `days` ago."""
+    if not days:
+        return status
+    back = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    return {**status, "last_linkedin_at": back, "last_posts_at": back}
+
+
+def _run(
+    factory: sessionmaker[Session], settings: Settings, tools: Tools, trigger: str, lookback_days: int | None = None
+) -> None:
     today = datetime.now(settings.tz).date()
     started_at = datetime.now(UTC).isoformat()
     with factory() as session:
@@ -1168,7 +1285,8 @@ def _run(factory: sessionmaker[Session], settings: Settings, tools: Tools, trigg
         checks = check_boards(tools.web, tracked, today, cfg.min_fit)
         if tools.treg:
             _step(factory, "searching LinkedIn and job boards")
-        found = search_all(tools.treg, tools.web, cfg, status, today, tools.reader) if tools.treg else Searches()
+        window = _looking_back(status, lookback_days)
+        found = search_all(tools.treg, tools.web, cfg, window, today, tools.reader) if tools.treg else Searches()
         with factory() as session:
             summary = apply_results(session, cfg, checks, found, today)
             session.commit()

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -132,14 +132,19 @@ def update_config(body: RadarConfigPatch, session: DbSession) -> RadarConfigOut:
 
 
 @router.post("/run", status_code=status.HTTP_202_ACCEPTED)
-def run_now(session: DbSession, runtime: RadarRuntime) -> dict[str, str]:
-    """Check now, in the background. The status shows progress; a second press while it runs is refused."""
+def run_now(
+    session: DbSession,
+    runtime: RadarRuntime,
+    days: Annotated[int | None, Query(ge=1, le=7, description="Search this many days back, this once")] = None,
+) -> dict[str, str]:
+    """Check now, in the background. The status shows progress; a second press while it runs is refused. `days`
+    searches LinkedIn and the hiring posts that far back this once, e.g. after changing what the radar keeps."""
     current = dict(radar.get_setting(session, "radar_status", {}))
     if radar.is_running(session, current):
         raise HTTPException(status.HTTP_409_CONFLICT, "The radar is already running.")
 
     def work() -> None:
-        radar.run_once(runtime.factory, runtime.settings, runtime.tools(), "manual")
+        radar.run_once(runtime.factory, runtime.settings, runtime.tools(), "manual", days)
 
     # marked before the thread starts, so the page's first refresh already sees it running and keeps polling
     current.update(running=True, step="starting", error="", started_at=datetime.now(UTC).isoformat())
@@ -167,9 +172,9 @@ def add(item_id: str, session: DbSession, today: Today, runtime: RadarRuntime) -
     session.commit()
     company = added.company
     if not (company.research.get("jobs") or {}).get("board"):
-        cid, title, move_id = company.id, item.title, added.apply_move.id
+        cid, title, move_id = company.id, item.title, added.move.id
         runtime.start(lambda: radar.find_board_for(runtime.factory, runtime.tools().web, cid, title, move_id, today))
-    return RadarAdded(company_id=company.id, move_id=added.apply_move.id)
+    return RadarAdded(company_id=company.id, move_id=added.move.id)
 
 
 @router.post("/items/{item_id}/dismiss")

@@ -559,7 +559,8 @@ export interface paths {
         put?: never;
         /**
          * Run Now
-         * @description Check now, in the background. The status shows progress; a second press while it runs is refused.
+         * @description Check now, in the background. The status shows progress; a second press while it runs is refused. `days`
+         *     searches LinkedIn and the hiring posts that far back this once, e.g. after changing what the radar keeps.
          */
         post: operations["run_now_api_radar_run_post"];
         delete?: never;
@@ -2430,6 +2431,8 @@ export interface components {
             core_only: boolean;
             /** Toronto Ok */
             toronto_ok: boolean;
+            /** Us Onsite Dm */
+            us_onsite_dm: boolean;
             /** Min Usd */
             min_usd: number;
             /** Min Cad */
@@ -2476,6 +2479,8 @@ export interface components {
             core_only?: boolean | null;
             /** Toronto Ok */
             toronto_ok?: boolean | null;
+            /** Us Onsite Dm */
+            us_onsite_dm?: boolean | null;
             /** Min Usd */
             min_usd?: number | null;
             /** Min Cad */
@@ -3867,7 +3872,10 @@ export interface operations {
     };
     run_now_api_radar_run_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Search this many days back, this once */
+                days?: number | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3883,6 +3891,15 @@ export interface operations {
                     "application/json": {
                         [key: string]: string;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

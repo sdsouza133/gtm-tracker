@@ -154,8 +154,10 @@ def search_params(cfg: RadarConfig, since_seconds: int) -> list[dict[str, str]]:
                     "postedLimit": posted,
                     "sortBy": "date",
                 }
-                if cfg.toronto_ok and not CANADA.search(location):
-                    params["workplaceType"] = "remote"  # US searches: remote roles only; Canadian roles can be on-site
+                # US searches: remote roles only, unless on-site US roles are kept for a DM; Canadian roles can be
+                # on-site
+                if cfg.toronto_ok and not cfg.us_onsite_dm and not CANADA.search(location):
+                    params["workplaceType"] = "remote"
                 searches.append(params)
     return searches
 

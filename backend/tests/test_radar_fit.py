@@ -1,8 +1,11 @@
 """Which roles fit: titles, places and pay."""
 
+from typing import Any
+
 import pytest
 
 from app.radar.fit import (
+    DM_ONLY,
     RadarConfig,
     company_domain,
     core_role,
@@ -102,9 +105,10 @@ def test_pay_floor(salary: str, canadian: bool, ok: bool) -> None:
 def test_fits_explains_why_not() -> None:
     assert fits({"title": "GTM Engineer", "location": "Remote", "salary": "$150K-$180K"}, CFG) == (True, "")
     assert fits({"title": "RevOps Analyst", "location": "Remote"}, CFG)[1] == "not a GTM engineering role"
-    assert fits({"title": "GTM Engineer", "location": "Austin, TX"}, CFG)[1] == "on-site in the US, or US-only"
+    no_dm = RadarConfig(us_onsite_dm=False)
+    assert fits({"title": "GTM Engineer", "location": "Austin, TX"}, no_dm)[1] == "on-site in the US, or US-only"
     us_only = {"title": "GTM Engineer", "location": "Remote", "flags": ["us_only"]}
-    assert fits(us_only, CFG)[1] == "on-site in the US, or US-only"
+    assert fits(us_only, no_dm)[1] == "on-site in the US, or US-only"
     assert fits({"title": "GTM Engineer", "location": "Remote", "salary": "$60K-$80K"}, CFG)[1] == "pay under the floor"
     # the two Canadian roles the radar used to drop
     onsite_in_hamilton = {"title": "Go-to-Market Engineer (AI & Sales Automation)", "location": "Hamilton, ON (Hybrid)"}
@@ -112,6 +116,36 @@ def test_fits_explains_why_not() -> None:
     assert fits({"title": "Senior AI Engineer (GTM)", "location": "Toronto, ON (Remote)"}, CFG) == (True, "")
     loose = RadarConfig(core_only=False, toronto_ok=False)
     assert fits({"title": "RevOps Analyst", "location": "Austin, TX"}, loose) == (True, "")
+
+
+def test_a_us_role_you_cant_do_from_toronto_is_kept_to_dm_the_hiring_manager() -> None:
+    austin: dict[str, Any] = {"title": "GTM Engineer", "location": "Austin, TX (Hybrid)"}
+    assert fits(austin, CFG) == (True, "")
+    assert austin["flags"] == [DM_ONLY]
+    us_only = {"title": "GTM Engineer", "location": "Remote", "flags": ["us_only"]}
+    assert fits(us_only, CFG) == (True, "")
+    assert us_only["flags"] == ["us_only", DM_ONLY]  # the DM asks about that too
+    # what a hiring manager can't waive, a role that isn't GTM engineering, and pay under the floor stay out
+    cleared = {
+        "title": "GTM Engineer",
+        "location": "Arlington, VA",
+        "snippet": "Requires an active security clearance.",
+    }
+    assert fits(cleared, CFG)[1] == "on-site in the US, or US-only"
+    citizen = {"title": "GTM Engineer", "location": "Remote", "flags": ["us_only"], "text": "Must be a US citizen."}
+    assert fits(citizen, CFG)[1] == "on-site in the US, or US-only"
+    revops = {"title": "RevOps Manager", "location": "Austin, TX"}
+    assert fits(revops, RadarConfig(core_only=False))[1] == "on-site in the US, or US-only"
+    assert fits({"title": "GTM Engineer", "location": "Austin, TX", "salary": "$60K-$80K"}, CFG)[1] == (
+        "pay under the floor"
+    )
+    # a role you can do from Toronto is a plain one: no DM flag, and an old one is dropped
+    toronto = {"title": "GTM Engineer", "location": "Toronto, ON (On-site)"}
+    assert fits(toronto, CFG) == (True, "")
+    assert DM_ONLY not in toronto.get("flags", [])
+    remote = {"title": "GTM Engineer", "location": "United States (Remote)", "flags": ["remote", DM_ONLY]}
+    assert fits(remote, CFG) == (True, "")
+    assert remote["flags"] == ["remote"]
 
 
 def test_config_from_setting_ignores_unknown_and_empty_values() -> None:

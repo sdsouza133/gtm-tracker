@@ -251,6 +251,91 @@ def test_strong_new_roles_go_on_the_board_with_people_to_write_to(
     assert bench.id
 
 
+def test_an_on_site_us_role_goes_on_the_board_as_a_dm_with_people_found_not_an_apply_move(
+    db: Session, factory: sessionmaker[Session], today: date
+) -> None:
+    db.commit()
+    val = {
+        "name": "Val Example",
+        "position": "Head of Revenue Operations at Delta",
+        "linkedinUrl": "https://www.linkedin.com/in/val-example",
+    }
+    treg = FakeTreg(
+        {
+            LINKEDIN_JOBS: pages([linkedin_item("31", "GTM Engineer", "Delta", "New York, NY (On-site)")], 25),
+            JOB_DETAILS: job_details(**{"31": {"descriptionText": "In office in New York four days a week."}}),
+            people.PROFILE_SEARCH: lambda q, _b: {"elements": [val] if q["title"] == "GTM" else []},
+        }
+    )
+    radar.run_once(factory, get_settings(), radar.Tools(web=FakeWeb(), treg=treg), "test")
+
+    searched = [q for tool, q, _, _ in treg.calls if tool == LINKEDIN_JOBS]
+    assert searched
+    assert all("workplaceType" not in q for q in searched)  # on-site US roles are searched for too
+    delta = db.scalars(select(Company).where(Company.name == "Delta")).one()
+    moves = db.scalars(select(Move).where(Move.company_id == delta.id)).all()
+    assert not any(m.type in (MoveType.APPLY, MoveType.EMAIL) for m in moves)
+    dm = next(m for m in moves if m.type is MoveType.LINKEDIN_DM)
+    assert dm.notes.startswith("Found by a refresh. Listed as: New York, NY (On-site).")
+    assert (dm.status, dm.notes.endswith("[found: Val Example]")) == (MoveStatus.DONE, True)  # Val is the one to DM
+    reach = next(m for m in moves if m.type is MoveType.REACH)
+    assert reach.notes.startswith("DM only: GTM Engineer, listed as New York, NY (On-site). Don't apply;")
+    assert delta.notes.startswith("DM only: GTM Engineer")
+    status = db.get(Setting, "radar_status")
+    assert status is not None
+    assert (status.value["summary"]["auto_added"], status.value["summary"]["people_added"]) == (1, 1)
+
+
+def test_roles_you_can_apply_to_take_the_add_slots_before_dm_only_ones(
+    db: Session, factory: sessionmaker[Session], today: date
+) -> None:
+    db.add(Setting(key="radar_config", value={"auto_add_max": 1}))
+    db.commit()
+    newest_onsite = linkedin_item("41", "GTM Engineer", "Onsite Co", "Boston, MA (On-site)")
+    older_remote = linkedin_item(
+        "42", "GTM Engineer", "Remote Co", postedDate=(datetime.now(UTC) - timedelta(hours=5)).isoformat()
+    )
+    treg = FakeTreg({LINKEDIN_JOBS: pages([newest_onsite, older_remote], 25), JOB_DETAILS: job_details()})
+    radar.run_once(factory, get_settings(), radar.Tools(web=FakeWeb(), treg=treg), "test")
+    inbox = {i.company: i.state for i in db.scalars(select(RadarItem))}
+    assert inbox == {"Remote Co": "added", "Onsite Co": "new"}
+
+
+def test_an_on_site_role_on_a_tracked_board_is_a_dm_move(
+    db: Session, factory: sessionmaker[Session], today: date
+) -> None:
+    c = tracked(db, today)
+    db.commit()
+    posting = ashby_job("GTM Engineer", UUID_NEW, location="Chicago, IL", posted=today.isoformat())
+    web = FakeWeb(json_by_url=ashby("acme", ashby_job("GTM Engineer", UUID_OLD, posted=today.isoformat()), posting))
+    assert radar.run_once(factory, get_settings(), radar.Tools(web=web, treg=None), "test")
+
+    moves = db.scalars(select(Move).where(Move.company_id == c.id)).all()
+    assert [m.type for m in moves] == [MoveType.LINKEDIN_DM]
+    assert moves[0].url == f"https://jobs.ashbyhq.com/acme/{UUID_NEW}"
+    db.refresh(c)
+    assert c.notes.startswith("DM only: GTM Engineer, listed as Chicago, IL.")
+    lines = db.scalars(select(Activity.text).where(Activity.kind == "radar")).all()
+    assert any("GTM Engineer (DM move added for today: on-site, don't apply)" in line for line in lines)
+    # the next pass doesn't add another for the same role
+    assert radar.run_once(factory, get_settings(), radar.Tools(web=web, treg=None), "test")
+    assert db.scalars(select(Move).where(Move.company_id == c.id)).all() == moves
+
+
+def test_a_lookback_searches_that_many_days_back_this_once(db: Session, factory: sessionmaker[Session]) -> None:
+    db.add(Setting(key="radar_status", value={"last_linkedin_at": datetime.now(UTC).isoformat()}))
+    db.add(Setting(key="radar_config", value={"ats_search": False}))
+    db.commit()
+    treg = FakeTreg({LINKEDIN_JOBS: {"elements": []}, POST_SEARCH: {"elements": []}})
+    assert radar.run_once(factory, get_settings(), radar.Tools(web=FakeWeb(), treg=treg), "test", lookback_days=7)
+    asked = [q for tool, q, _, _ in treg.calls if tool in (LINKEDIN_JOBS, POST_SEARCH)]
+    assert {q["postedLimit"] for q in asked} == {"week"}  # not the last day, as the last good run would give
+    status = db.get(Setting, "radar_status")
+    assert status is not None
+    db.refresh(status)
+    assert status.value["last_linkedin_at"] >= status.value["started_at"]  # the next pass goes back to this one
+
+
 def test_two_postings_of_one_role_get_one_apply_move(db: Session, factory: sessionmaker[Session]) -> None:
     db.commit()
     treg = FakeTreg(
